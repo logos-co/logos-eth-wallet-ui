@@ -1,0 +1,26 @@
+{
+  "name": "eth_wallet_intent_probe",
+  "display_name": "Ethereum wallet intent probe",
+  "version": "1.0.0",
+  "type": "ui_qml",
+  "interface": "universal",
+  "category": "testing",
+  "description": "Test fixture: an app whose backend asks intents_module for the Ethereum wallet's intents and shows what came back (not a real app)",
+  "main": "eth_wallet_intent_probe_plugin",
+  "backend": "module",
+  "view": "qml/Main.qml",
+  "icon": "src/icons/icon.png",
+  "dependencies": [],
+  "interface_dependencies": [
+    { "name": "intents", "file": "contracts/intents.lidl", "input": "logos-intents-module" }
+  ],
+  "uses": [
+    { "intent": "evm.transactions.send" }
+  ],
+  "codegen": { "rep": "src/eth_wallet_intent_probe.rep" },
+  "nix": {
+    "packages": { "build": [], "runtime": [] },
+    "external_libraries": [],
+    "cmake": { "find_packages": [], "extra_sources": [], "extra_include_dirs": [], "extra_link_libraries": [] }
+  }
+}

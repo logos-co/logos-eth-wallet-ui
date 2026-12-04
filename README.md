@@ -108,6 +108,16 @@ the send is final: `ok` with every hash for a broadcast, otherwise the sender's 
 the error. Basecamp's broker passes an error code it does not know — `stuck` is one — to the
 app as `failed`, without the data that carries the reason.
 
+The backend runs as the core module `eth_wallet_ui_backend`, and an app's backend can ask it
+for `evm.transactions.send` through `intents_module` too: the backend takes the delivery,
+puts it up in the same review and answers it itself, once the review is declined or the send
+is final. The view keeps answering what reaches it by Basecamp's QML path, one review at a
+time across both. An answer through `intents_module` carries only that module's codes
+(`bad_request`, `cancelled`, `timeout`, `failed`; a signer's rejection is `cancelled`), and
+it hands a requester no data with a refusal, so the reason is in the backend's log line. The
+app's own six requests (signing, unlock, accounts, RPC settings, verified routing, token
+lists) stay on the QML path until their providers answer on `intents_module` in a release.
+
 ## Accounts and secrets
 
 The UI holds no secret. It reads the signer manager's account inventory, labels and wallet
@@ -143,7 +153,8 @@ clear message. `doctests/eth-wallet-ui-e2e.test.yaml` builds the actual plugin a
 core modules, including `evm_assets_module`, then checks the empty-wallet UI through the QML
 inspector.
 
-`nix run .#ui-tests` runs `tests/*.mjs` in Basecamp: the backend as a core module. Until
+`nix run .#ui-tests` runs `tests/*.mjs` in Basecamp: the backend as a core module, and the
+intent through `intents_module` (with the probe app in `tests/fixtures/intent-probe`). Until
 `logos-eth-wallet-backend` publishes its `config`, the flake hands Basecamp the backend's own
 dependencies, which the builder cannot find.
 

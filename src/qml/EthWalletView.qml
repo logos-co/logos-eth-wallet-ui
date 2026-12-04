@@ -271,6 +271,12 @@ Item {
             // before the `intentSend` binding has been refreshed, and would then read the
             // record it replaced.
             var r = root.j(root.backend.intentSendJson, "{}")
+            // A request delivered through intents_module took the review: this one ends.
+            if (root.intentSendRequestId !== "" && r.requestId !== undefined
+                    && r.requestId !== root.intentSendRequestId && !root.sendPending) {
+                root.answerIntent(false, ({}), "cancelled")
+                return
+            }
             if (r.error === undefined || root.intentSendRequestId === "") return
             if (r.requestId !== undefined && r.requestId !== root.intentSendRequestId) return
             root.answerIntent(false, ({ detail: r.detail || "" }), String(r.error))

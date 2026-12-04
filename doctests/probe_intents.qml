@@ -746,6 +746,34 @@ Item {
         root.dismissOutcome()
     }
 
+    // The backend also takes evm.transactions.send from intents_module and puts it up in the
+    // same review. One review at a time on both paths: the delivered one replacing this view's
+    // ends the view's request, and the delivered one is the backend's to answer.
+    function assertADeliveredReviewEndsTheViewsRequest() {
+        console.log("")
+        console.log("a request delivered through intents_module takes the review: the one this view")
+        console.log("was answering ends `cancelled`, and the delivered one is the backend's to answer")
+        var root = view.item
+        root.dismissOutcome(); fake.lastSendOutcomeJson = ""
+        var calls = [{ to: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", value: "0x0", data: "0x5ae401dc", label: "Swap" }]
+        shell.intentRequested("req_14", "evm.transactions.send", ({ purpose: "p", calls: calls }), "app_a")
+        fake.intentSendJson = JSON.stringify({ requestId: "req_14", requester: "app_a", chainId: 11155111,
+                                               from: probe.me, purpose: "p", tier: "normal", calls: calls })
+        var before = probe.responses.length
+        var declinedBefore = probe.declined
+        fake.intentSendJson = JSON.stringify({ requestId: "dsp_1", requester: "app_b_backend", chainId: 11155111,
+                                               from: probe.me, purpose: "q", tier: "normal", calls: calls })
+        check("the view's request is answered", probe.responses.length, before + 1)
+        check("...for its own id", probe.lastResponse().requestId, "req_14")
+        check("...cancelled", probe.lastResponse().error, "cancelled")
+        check("...and the id is spent", root.intentSendRequestId, "")
+        check("the delivered review is the one open", root.intentSendOpen, true)
+        check("...naming who asked", inDialog("intentSendDialog", "intentSendRequester").value, "app_b_backend")
+        pressInDialog("intentSendDialog", "intentSendCancel")
+        check("declining it reaches the backend", probe.declined, declinedBefore + 1)
+        check("...and answers nothing here: the backend answers it", probe.responses.length, before + 1)
+    }
+
     Loader {
         id: view
         anchors.fill: parent
@@ -778,6 +806,7 @@ Item {
             probe.assertTokenListsHop()
             probe.assertAnotherAppsSendIsReviewedAndAnswered()
             probe.assertAStuckSendIsNotCalledUnsent()
+            probe.assertADeliveredReviewEndsTheViewsRequest()
 
             console.log("")
             console.log(probe.failures ? "RESULT: FAILURES" : "RESULT: ALL PASS")

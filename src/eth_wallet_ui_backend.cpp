@@ -1,6 +1,7 @@
 #include "eth_wallet_ui_backend.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -25,6 +26,8 @@ constexpr int kMaxSilentPolls = 3;
 // block, so a faster poll cannot learn anything new. It also clears eth_rpc's 5s verdict TTL
 // above, so a tick does not collide with the verified-proxy probe.
 constexpr int kQuotePollMs = 12000;
+const QString kIntentsModule = QStringLiteral("intents_module");
+constexpr int kIntentsCallMs = 10000;
 } // namespace
 
 // Wired here rather than in onContextReady: a lane entered before its spinner and its re-run
@@ -658,9 +661,11 @@ void EthWalletUiBackend::pollSend()
     // Published BEFORE the pending id clears, so the waiting dialog is never replaced by
     // nothing. The shell returns the user here the moment the signer answers, and a screen
     // that goes blank on arrival makes the trip look like it happened for no reason.
+    const QString settledId = pendingRequestId();
     setLastSendOutcomeJson(toJsonCompact(polled.outcome));
     setPendingApprovalHandle(QString());
     setPendingRequestId(QString());
+    answerSettledDelivery(settledId);
     refresh();
     // AFTER refresh, which clears lastError on entry. Onto the wallet's own error line rather
     // than sendError: clearing pendingRequestId above closes both dialogs in the same turn, so
@@ -684,9 +689,11 @@ void EthWalletUiBackend::cancelSend()
         return;
     }
     m_sendPoll.stop();
+    const QString settledId = pendingRequestId();
     setLastSendOutcomeJson(toJsonCompact(cancelled.outcome));
     setPendingApprovalHandle(QString());
     setPendingRequestId(QString());
+    answerSettledDelivery(settledId);
 }
 
 void EthWalletUiBackend::refreshTxStatus(QString hashHex)
@@ -948,6 +955,11 @@ void EthWalletUiBackend::loadContacts()
 
 void EthWalletUiBackend::reviewIntentSend(QString requestJson)
 {
+    openIntentReview(requestJson, QString());
+}
+
+void EthWalletUiBackend::openIntentReview(const QString &requestJson, const QString &dispatch)
+{
     QStringList held;
     for (const QJsonValue &v : QJsonDocument::fromJson(accountsJson().toUtf8()).array())
         held << v.toString();
@@ -956,6 +968,18 @@ void EthWalletUiBackend::reviewIntentSend(QString requestJson)
         allowedChains << v.toObject().value(QStringLiteral("chainId")).toInt();
     const IntentSendChecked checked = checkIntentSend(
         requestJson, shown(), held, allowedChains, !pendingRequestId().isEmpty());
+    if (!checked.ok && !dispatch.isEmpty()) {
+        // Answered from here, and the review on screen stays: nothing of it reached the human.
+        qInfo().noquote() << "eth_wallet_ui: evm.transactions.send from"
+                          << parseObject(requestJson).value(QStringLiteral("requester")).toString()
+                          << "refused:" << checked.error << "-" << checked.detail;
+        respondIntent(dispatch, false, QJsonObject{{QStringLiteral("code"), checked.error},
+                                                   {QStringLiteral("detail"), checked.detail}},
+                      checked.error);
+        return;
+    }
+    // One review at a time: the delivery it replaces hears so.
+    respondIntent(m_deliveries.open(dispatch), false, QJsonObject{}, QStringLiteral("cancelled"));
     if (!checked.ok) {
         // Published with its refusal rather than answered from here: the view holds the
         // intent's id and is the one that answers the shell.
@@ -967,6 +991,9 @@ void EthWalletUiBackend::reviewIntentSend(QString requestJson)
             {QStringLiteral("detail"), checked.detail}}));
         return;
     }
+    if (!dispatch.isEmpty())
+        qInfo().noquote() << "eth_wallet_ui: evm.transactions.send from"
+                          << checked.review.value(QStringLiteral("requester")).toString() << "is under review";
     setIntentSendJson(toJsonCompact(checked.review));
 
     // Price it, so the human sees the ceiling before deciding. A refusal here is shown and
@@ -1020,6 +1047,17 @@ void EthWalletUiBackend::acceptIntentSend()
         shown(), held, allowedChains, !pendingRequestId().isEmpty());
     if (!checked.ok) {
         m_intentSendInFlight.release(slot);
+        // A delivered request is answered here and leaves the screen; the view does both for
+        // its own.
+        const QString dispatch = m_deliveries.close();
+        if (!dispatch.isEmpty()) {
+            respondIntent(dispatch, false, QJsonObject{{QStringLiteral("code"), checked.error},
+                                                       {QStringLiteral("detail"), checked.detail}},
+                          checked.error);
+            setIntentSendPricing(false);
+            setIntentSendJson(QString());
+            return;
+        }
         QJsonObject cur = review;
         cur.insert(QStringLiteral("error"), checked.error);
         cur.insert(QStringLiteral("detail"), checked.detail);
@@ -1027,8 +1065,10 @@ void EthWalletUiBackend::acceptIntentSend()
         return;
     }
     const quint64 gen = m_dataGen;
+    // Which delivery this send answers: the review may be replaced while the sender works.
+    const QString dispatch = m_deliveries.reviewing;
     modules().tx_sender_module.sendAsyncResult(toJsonCompact(checked.senderRequest),
-        [this, slot, gen](logos::AsyncResult<QString> res) {
+        [this, slot, gen, dispatch](logos::AsyncResult<QString> res) {
             m_intentSendInFlight.release(slot);
             if (!m_intentSendInFlight.isCurrent(slot))
                 return;
@@ -1052,6 +1092,10 @@ void EthWalletUiBackend::acceptIntentSend()
             setLastSendOutcomeJson(QString());
             setPendingApprovalHandle(sent.handle);
             setPendingRequestId(sent.requestId);
+            respondIntent(m_deliveries.accepted(dispatch, sent.requestId), false,
+                          QJsonObject{{QStringLiteral("code"), QStringLiteral("busy")},
+                                      {QStringLiteral("detail"), QStringLiteral("the wallet is already waiting on a send")}},
+                          QStringLiteral("busy"));
             setIntentSendJson(QString());
             m_sendPoll.start();
         },
@@ -1060,6 +1104,40 @@ void EthWalletUiBackend::acceptIntentSend()
 
 void EthWalletUiBackend::declineIntentSend()
 {
+    respondIntent(m_deliveries.close(), false, QJsonObject{}, QStringLiteral("cancelled"));
     setIntentSendPricing(false);
     setIntentSendJson(QString());
+}
+
+// ── intents_module ─────────────────────────────────────────────────────────────────────
+
+QString EthWalletUiBackend::deliver(const QString &dispatch, const QString &intent,
+                                    const QString &paramsJson, const QString &requester)
+{
+    if (intent != QLatin1String("evm.transactions.send"))
+        return QStringLiteral("{\"ok\":false}");
+    // Taken at once; checked and put on screen after this call returns.
+    const QJsonObject request{{QStringLiteral("requestId"), dispatch},
+                              {QStringLiteral("requester"), requester},
+                              {QStringLiteral("params"), parseObject(paramsJson)}};
+    QTimer::singleShot(0, this, [this, dispatch, request] { openIntentReview(toJsonCompact(request), dispatch); });
+    return QStringLiteral("{\"ok\":true}");
+}
+
+void EthWalletUiBackend::answerSettledDelivery(const QString &requestId)
+{
+    const QString dispatch = m_deliveries.settled(requestId);
+    if (dispatch.isEmpty())
+        return;
+    const IntentAnswer a = answerFromOutcome(lastSendOutcomeJson(), requestId);
+    respondIntent(dispatch, a.ok, a.result, a.error);
+}
+
+void EthWalletUiBackend::respondIntent(const QString &dispatch, bool ok, const QJsonObject &data,
+                                       const QString &error)
+{
+    if (dispatch.isEmpty() || !isContextReady())
+        return;
+    modules().bind_intents(kIntentsModule).respondAsync(dispatch, ok, toJsonCompact(data),
+        ok ? QString() : intentsModuleError(error), [](QString) {}, Timeout(kIntentsCallMs));
 }
