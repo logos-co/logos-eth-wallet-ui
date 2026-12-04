@@ -9,7 +9,7 @@
 #include "eth_wallet_ui_intent.h"
 #include "eth_wallet_ui_scope.h"
 #include "rep_eth_wallet_ui_source.h"
-#include "logos_ui_plugin_context.h"
+#include "logos_module_context.h"
 
 // The Ethereum wallet UI backend.
 //
@@ -22,7 +22,7 @@
 // deciding whether a reply is rendered is executed by doctests/test_apply.cpp rather than
 // described by a grep over this file.
 class EthWalletUiBackend : public EthWalletUiSimpleSource,
-                           public LogosUiPluginContext
+                           public LogosModuleContext
 {
 public:
     EthWalletUiBackend();
@@ -54,6 +54,12 @@ public:
     /// publishes an account or a network gets it whether it asked for it or not.
     void setSelectedAccount(QString address) override;
     void setActiveNetworkJson(QString networkJson) override;
+
+    /// intents_module's delivery, through the generated glue, which takes it from
+    /// intents_module only. `evm.transactions.send` is put up for review as the QML path's is,
+    /// and answered once the human declines it or its send settles.
+    QString deliver(const QString &dispatch, const QString &intent, const QString &paramsJson,
+                    const QString &requester);
 
 protected:
     void onContextReady() override;
@@ -128,6 +134,15 @@ private:
     /// Surface a backend refusal verbatim on the wallet's own error line.
     bool failed(const QString &reply, const QString &context);
 
+    /// Check a request and, when it passes, put it up for review and price it. `dispatch` is
+    /// intents_module's, empty for the QML path, whose refusals the view answers.
+    void openIntentReview(const QString &requestJson, const QString &dispatch);
+    /// Answer a delivery of intents_module's, once, in the codes it passes on (intentsModuleError).
+    /// Empty `dispatch`: none waiting.
+    void respondIntent(const QString &dispatch, bool ok, const QJsonObject &data, const QString &error);
+    /// The pending send settled: the delivery waiting on it hears how.
+    void answerSettledDelivery(const QString &requestId);
+
     /// Re-enter on a clean event-loop stack. Required from event callbacks: calling out
     /// synchronously from an IPC callback blocks the thread that would deliver the reply.
     void refreshSoon();
@@ -177,6 +192,8 @@ private:
     /// claims, because the dialog's buttons are disabled while either is held.
     InFlight m_intentPriceInFlight;
     InFlight m_intentSendInFlight;
+    /// Which intents_module delivery the review on screen and the pending send answer.
+    IntentDeliveries m_deliveries;
     /// Whether anything queued behind the live quote was a user edit. Carried separately, or a
     /// keystroke arriving behind a timer tick replays as a tick and its refusal is swallowed.
     bool m_quoteAgainInteractive = false;

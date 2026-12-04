@@ -232,3 +232,72 @@ inline IntentAnswer answerFromOutcome(const QString &lastSendOutcomeJson, const 
         a.result.insert(QStringLiteral("reason"), reason);
     return a;
 }
+
+/// The code intents_module passes on for one of the wallet's own refusal or outcome words. A
+/// provider may report bad_request, cancelled, timeout and failed only, and anything else
+/// reaches the requester as failed. The wallet's word still goes in the answer's data (`code`
+/// for a refusal, `status` for an outcome), though intents_module today hands a requester the
+/// data of an ok answer only. A signer's rejection is the person saying no, as a declined
+/// review is.
+inline QString intentsModuleError(const QString &word)
+{
+    if (word == QLatin1String("bad_request") || word == QLatin1String("cancelled")
+        || word == QLatin1String("timeout"))
+        return word;
+    if (word == QLatin1String("rejected"))
+        return QStringLiteral("cancelled");
+    return QStringLiteral("failed");
+}
+
+/// Which intents_module delivery of `evm.transactions.send` each answer goes to. The view
+/// answers what reached it by its QML path; this follows deliveries only, from the review on
+/// screen to the send it became. One review at a time, as on the QML path: a newer request
+/// ends the one on screen, and its asker hears `cancelled`. Pure, so
+/// doctests/test_intent_send.cpp runs it.
+struct IntentDeliveries {
+    /// The delivery whose review is on screen. Empty for none, or for a QML-path review.
+    QString reviewing;
+    /// The delivery whose accepted send is pending, and that send's request id.
+    QString sending;
+    QString sendRequestId;
+
+    /// A review opens for `dispatch` (empty: one from the QML path). Returns the delivery it
+    /// displaced, to be answered `cancelled`.
+    QString open(const QString &dispatch)
+    {
+        const QString was = reviewing;
+        reviewing = dispatch;
+        return was == dispatch ? QString() : was;
+    }
+    /// The review ended without a send: declined, or refused. Returns its delivery to answer.
+    QString close()
+    {
+        const QString was = reviewing;
+        reviewing.clear();
+        return was;
+    }
+    /// The sender took the send of the review for `reviewDispatch` (empty: a QML-path one) as
+    /// `requestId`. Returns a delivery whose review the send's success wiped from the screen:
+    /// it opened while the send was in flight, and is answered `busy`.
+    QString accepted(const QString &reviewDispatch, const QString &requestId)
+    {
+        const QString was = reviewing;
+        reviewing.clear();
+        if (!reviewDispatch.isEmpty() && was == reviewDispatch) {
+            sending = reviewDispatch;
+            sendRequestId = requestId;
+            return QString();
+        }
+        return was;
+    }
+    /// The send `requestId` settled. Returns the delivery waiting on it, if it was one.
+    QString settled(const QString &requestId)
+    {
+        if (sending.isEmpty() || requestId != sendRequestId)
+            return QString();
+        const QString was = sending;
+        sending.clear();
+        sendRequestId.clear();
+        return was;
+    }
+};

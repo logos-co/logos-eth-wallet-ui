@@ -1,0 +1,10 @@
+// Test fixture: asks intents_module for an intent and publishes what came back.
+class EthWalletIntentProbe
+{
+    // `paramsJson` is a JSON object.
+    SLOT(void ask(QString intent, QString paramsJson))
+    // The latest request's outcome: "asking", "waiting", "ok", "error: <code>" or "refused: <why>".
+    PROP(QString outcome="" READONLY)
+    // The settled answer's data, as JSON; "{}" until one settles.
+    PROP(QString data="{}" READONLY)
+}

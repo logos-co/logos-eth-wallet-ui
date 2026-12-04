@@ -117,6 +117,42 @@ int main()
         a = answerFromOutcome(QString(), QStringLiteral("snd_4"));
         expect("no outcome yet", "answers nothing", !a.ok && a.error.isEmpty() && a.result.isEmpty());
     }
+    std::printf("\nintents_module's codes for the wallet's words\n");
+    {
+        same("bad_request passes", intentsModuleError(QStringLiteral("bad_request")), QStringLiteral("bad_request"));
+        same("cancelled passes", intentsModuleError(QStringLiteral("cancelled")), QStringLiteral("cancelled"));
+        same("timeout passes", intentsModuleError(QStringLiteral("timeout")), QStringLiteral("timeout"));
+        same("a signer's rejection is the person saying no", intentsModuleError(QStringLiteral("rejected")), QStringLiteral("cancelled"));
+        same("busy is failed, its word in the data", intentsModuleError(QStringLiteral("busy")), QStringLiteral("failed"));
+        same("stuck is failed", intentsModuleError(QStringLiteral("stuck")), QStringLiteral("failed"));
+        same("failed stays failed", intentsModuleError(QStringLiteral("failed")), QStringLiteral("failed"));
+    }
+    std::printf("\nintents_module deliveries: who hears what\n");
+    {
+        IntentDeliveries d;
+        same("a first delivery displaces nothing", d.open(QStringLiteral("dsp_1")), QString());
+        same("a second ends the first", d.open(QStringLiteral("dsp_2")), QStringLiteral("dsp_1"));
+        same("...and is the one on screen", d.reviewing, QStringLiteral("dsp_2"));
+        same("the same delivery again displaces nothing", d.open(QStringLiteral("dsp_2")), QString());
+        same("a QML-path review ends a delivered one", d.open(QString()), QStringLiteral("dsp_2"));
+        same("closing a QML-path review answers no delivery", d.close(), QString());
+        d.open(QStringLiteral("dsp_3"));
+        same("declining a delivered review answers it", d.close(), QStringLiteral("dsp_3"));
+        same("...once", d.close(), QString());
+        d.open(QStringLiteral("dsp_4"));
+        same("its send taken, nothing is answered yet", d.accepted(QStringLiteral("dsp_4"), QStringLiteral("snd_4")), QString());
+        same("...and nothing is on screen", d.reviewing, QString());
+        same("another send settling answers nobody", d.settled(QStringLiteral("snd_x")), QString());
+        same("its own send settling answers it", d.settled(QStringLiteral("snd_4")), QStringLiteral("dsp_4"));
+        same("...once", d.settled(QStringLiteral("snd_4")), QString());
+        d.open(QStringLiteral("dsp_5"));
+        d.open(QStringLiteral("dsp_6"));
+        same("a send taken for a review another displaced: that one is wiped, and answered",
+             d.accepted(QStringLiteral("dsp_5"), QStringLiteral("snd_5")), QStringLiteral("dsp_6"));
+        same("...and the displaced one waits on nothing", d.settled(QStringLiteral("snd_5")), QString());
+        same("a QML-path send settling answers no delivery", d.accepted(QString(), QStringLiteral("snd_7")), QString());
+        same("...when it settles either", d.settled(QStringLiteral("snd_7")), QString());
+    }
     std::printf("\nRESULT: %s\n", failures ? "FAILED" : "ALL PASS");
     return failures ? 1 : 0;
 }
