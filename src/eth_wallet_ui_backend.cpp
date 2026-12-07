@@ -72,6 +72,13 @@ bool EthWalletUiBackend::failed(const QString &reply, const QString &context)
     return true;
 }
 
+bool EthWalletUiBackend::closing(const char *what) const
+{
+    if (m_unloading && what)
+        qInfo().noquote() << "eth_wallet_ui:" << what << "not started: the app is closing";
+    return m_unloading;
+}
+
 Selection EthWalletUiBackend::shown() const
 {
     return selectionOf(selectedAccount(), activeNetworkJson());
@@ -211,7 +218,7 @@ void EthWalletUiBackend::setActiveNetworkJson(QString networkJson)
 
 void EthWalletUiBackend::refreshSoon()
 {
-    QTimer::singleShot(0, [this] { refresh(); });
+    QTimer::singleShot(0, this, [this] { refresh(); });
 }
 
 void EthWalletUiBackend::applyVerifiedProxy(const QString &verdictJson)
@@ -220,7 +227,7 @@ void EthWalletUiBackend::applyVerifiedProxy(const QString &verdictJson)
     const VerdictApplied v = applyVerdict(s, verdictJson, m_vpSilent, kMaxSilentPolls);
     m_vpSilent = v.silent;
     publishScope(s);
-    if (!v.poll)
+    if (!v.poll || closing())
         m_vpPoll.stop();
     else if (!m_vpPoll.isActive())
         m_vpPoll.start();
@@ -258,13 +265,13 @@ void EthWalletUiBackend::onContextReady()
             refreshSoon();
     });
     modules().eth_wallet_backend.onSend_status_changed([this](QString) {
-        QTimer::singleShot(0, [this] { pollSend(); });
+        QTimer::singleShot(0, this, [this] { pollSend(); });
     });
     // A settled receipt moves balances and one history row, not the network or the accounts.
     // The event names a HASH and no scope, so it cannot be filtered — the re-read it triggers
     // is checked against the selection on screen by the appliers instead.
     modules().eth_wallet_backend.onTx_status_changed([this](QString) {
-        QTimer::singleShot(0, [this] { loadBalancesAndHistory(); });
+        QTimer::singleShot(0, this, [this] { loadBalancesAndHistory(); });
     });
     // The keystore is mutated from another app entirely, so the roster and the NAMES on it
     // move without this view doing anything. The count in the payload is advisory — a rename
@@ -320,6 +327,8 @@ void EthWalletUiBackend::loadNetwork()
 {
     const quint64 registryGen = m_registryGen;
     const QString all = modules().eth_wallet_backend.list_networks();
+    if (closing())
+        return;
     if (registryGen != m_registryGen) {
         m_refreshAgain = true;
         return;
@@ -348,6 +357,8 @@ void EthWalletUiBackend::loadNetwork()
         const QJsonObject network = networkValue.toObject();
         const int chainId = network.value(QStringLiteral("chainId")).toInt();
         const QString reply = modules().eth_wallet_backend.list_tokens(chainId);
+        if (closing())
+            return;
         if (!replyOk(reply)) {
             setLastError(refusal(reply, QStringLiteral("tokens")));
             continue;
@@ -372,11 +383,24 @@ void EthWalletUiBackend::loadAccounts()
     // BOTH reads before EITHER write: each is a synchronous call that spins the event loop, so
     // a roster published between them is on screen under the names it had before — and an
     // account that just left the keystore is on screen with nothing selected beside it.
+    // The app may begin closing inside any of them: then no further read goes out.
+    if (closing())
+        return;
     const QString reply = modules().eth_wallet_backend.list_accounts();
+    if (closing())
+        return;
     const QString labels = modules().eth_wallet_backend.get_account_labels();
+    if (closing())
+        return;
     const QString wallets = modules().eth_wallet_backend.get_account_wallets();
+    if (closing())
+        return;
     const QString roster = modules().eth_wallet_backend.account_roster();
+    if (closing())
+        return;
     const QString signerWallets = modules().eth_wallet_backend.signer_wallets();
+    if (closing())
+        return;
     if (failed(reply, QStringLiteral("accounts")))
         return;
     setAccountsJson(member(reply, "accounts"));
@@ -411,7 +435,7 @@ void EthWalletUiBackend::loadAccounts()
 
 void EthWalletUiBackend::refreshAccounts()
 {
-    if (m_inFlight)
+    if (m_inFlight || closing())
         return;
     quint64 slot = 0;
     if (!m_accountsRead.take(kOneCallBudgetMs, &slot))
@@ -432,6 +456,8 @@ void EthWalletUiBackend::refreshAccounts()
 
 void EthWalletUiBackend::loadBalancesAndHistory()
 {
+    if (closing())
+        return;
     if (selectedAccount().isEmpty()) {
         ScopedState s = scopeSnapshot();
         applyNoAccount(s);
@@ -466,6 +492,10 @@ void EthWalletUiBackend::loadBalancesAndHistory()
                 // so a reply for another selection still names the order that was chosen.
                 adoptTokenSort(reply, sortGen);
                 applyBalancesReply(reply);
+            }
+            if (closing()) {
+                m_dataLane.release(slot);
+                return;
             }
             modules().eth_wallet_backend.get_historyAsyncResult(who,
                 [this, gen, slot](logos::AsyncResult<QString> hist) {
@@ -519,7 +549,7 @@ void EthWalletUiBackend::loadFeeTiers()
     // whole fees allowance. Not moved to the Send dialog's open path instead — that would
     // relocate the same freeze onto a click.
     quint64 slot = 0;
-    if (!beginClaim(m_feesInFlight, &slot, [this](bool on) { setFeeTiersLoading(on); }, 1, kSendCallBudgetMs))
+    if (closing() || !beginClaim(m_feesInFlight, &slot, [this](bool on) { setFeeTiersLoading(on); }, 1, kSendCallBudgetMs))
         return;
     const quint64 gen = m_dataGen;
     if (shown().chainId == 0) {
@@ -545,6 +575,8 @@ void EthWalletUiBackend::refresh()
     // Queued, not dropped: the synchronous reads below spin the event loop, so a chain change
     // arriving mid-refresh would otherwise never be read and the view would keep the previous
     // network's data with the backend already on the new one.
+    if (closing())
+        return;
     if (m_inFlight) {
         m_refreshAgain = true;
         return;
@@ -559,7 +591,7 @@ void EthWalletUiBackend::refresh()
     refreshVerifiedProxy();
 
     m_inFlight = false;
-    if (m_refreshAgain) {
+    if (m_refreshAgain && !closing()) {
         m_refreshAgain = false;
         refreshSoon();
     }
@@ -567,6 +599,8 @@ void EthWalletUiBackend::refresh()
 
 void EthWalletUiBackend::selectAccount(QString address)
 {
+    if (closing())
+        return;
     // The setter IS the withdrawal — see publishSelection().
     setSelectedAccount(address);
     loadBalancesAndHistory();
@@ -574,6 +608,8 @@ void EthWalletUiBackend::selectAccount(QString address)
 
 void EthWalletUiBackend::selectChain(int chainId)
 {
+    if (closing())
+        return;
     setLastError(QString());
     if (!adoptChain(chainId))
         return;
@@ -588,6 +624,8 @@ void EthWalletUiBackend::quote(QString requestJson)
 
 void EthWalletUiBackend::runQuote(const QString &requestJson, bool interactive)
 {
+    if (closing())
+        return;
     if (requestJson != m_quoteRequest)
         ++m_quoteGen;
     m_quoteRequest = requestJson;
@@ -647,7 +685,7 @@ void EthWalletUiBackend::setQuoteAutoRefresh(bool on)
     }
     s.sendError.clear();
     publishScope(s);
-    if (!m_quotePoll.isActive())
+    if (!m_quotePoll.isActive() && !closing())
         m_quotePoll.start();
 }
 
@@ -663,6 +701,10 @@ void EthWalletUiBackend::submitSend(QString requestJson)
         if (!another)
             setSendSubmitting(false);
     });
+    // The app is closing: nothing is sent, and sendSubmitting still comes down (the guard
+    // above), which is what ends the view's wait.
+    if (closing("send"))
+        return;
     ScopedState s = scopeSnapshot();
     // One send at a time, whoever asked for it: the wallet follows one pending send, and a
     // second would leave the first unwatched. Checked here, not only in the view, whose copy
@@ -678,6 +720,9 @@ void EthWalletUiBackend::submitSend(QString requestJson)
     // multi module, so it dispatches queued events inline and the selection can move inside it.
     const quint64 gen = m_dataGen;
     const QString reply = modules().eth_wallet_backend.send(requestJson, nullptr, Timeout(kSendCallBudgetMs));
+    // Taken as the app began closing: nothing follows it from here, and the Signer still shows it.
+    if (closing() && replyOk(reply))
+        qWarning().noquote() << "eth_wallet_ui: a send was taken as the app closed; nothing follows it here:" << reply;
     ScopedState after = scopeSnapshot();
     const SendApplied sent = applySend(after, reply, selectionHeld(gen));
     if (sent.accepted)
@@ -691,11 +736,14 @@ void EthWalletUiBackend::submitSend(QString requestJson)
     setLastSendOutcomeJson(QString());
     setApprovalHandle(sent.handle);
     setPendingRequestId(sent.requestId);
-    m_sendPoll.start();
+    if (!closing())
+        m_sendPoll.start();
 }
 
 void EthWalletUiBackend::pollSend()
 {
+    if (closing())
+        return;
     if (pendingRequestId().isEmpty()) {
         m_sendPoll.stop();
         return;
@@ -716,6 +764,8 @@ void EthWalletUiBackend::pollSend()
     setApprovalHandle(QString());
     setPendingRequestId(QString());
     answerSettledDelivery(settledId);
+    if (closing())
+        return;
     refresh();
     // AFTER refresh, which clears lastError on entry. Onto the wallet's own error line rather
     // than sendError: clearing pendingRequestId above closes both dialogs in the same turn, so
@@ -734,7 +784,7 @@ void EthWalletUiBackend::cancelSend()
 void EthWalletUiBackend::withdrawPendingSend(bool reportRefusal)
 {
     const QString id = pendingRequestId();
-    if (id.isEmpty())
+    if (id.isEmpty() || closing("cancel_send"))
         return;
     // Refused once the broadcast is claimed: the send may be on its way, and the poll says how
     // it ends. Taken, the reply is the cancelled send. `cancel_send` is SYNC and dispatches
@@ -760,7 +810,7 @@ void EthWalletUiBackend::withdrawPendingSend(bool reportRefusal)
 void EthWalletUiBackend::refreshTxStatus(QString hashHex)
 {
     quint64 slot = 0;
-    if (selectedAccount().isEmpty() || hashHex.isEmpty())
+    if (selectedAccount().isEmpty() || hashHex.isEmpty() || closing())
         return;
     if (!beginClaim(m_txStatusInFlight, &slot, [this](bool on) { setTxStatusLoading(on); }))
         return;
@@ -787,7 +837,8 @@ void EthWalletUiBackend::resendBlockedNonce(int chainId)
     for (const QJsonValue &v : QJsonDocument::fromJson(blockedNoncesJson().toUtf8()).array())
         if (v.toObject().value(QStringLiteral("chainId")).toInt() == chainId)
             blocked = v.toObject();
-    if (blocked.value(QStringLiteral("resend")).toObject().isEmpty() || !pendingRequestId().isEmpty())
+    if (blocked.value(QStringLiteral("resend")).toObject().isEmpty() || !pendingRequestId().isEmpty()
+        || closing("resend"))
         return;
     quint64 slot = 0;
     if (!beginClaim(m_resendInFlight, &slot, [this](bool on) { setResendLoading(on); }, 3, kSendCallBudgetMs))
@@ -802,7 +853,7 @@ void EthWalletUiBackend::resendBlockedNonce(int chainId)
     // replace. Any other answer, an error included, still goes on to the review.
     modules().eth_wallet_backend.refresh_tx_statusAsyncResult(selectedAccount(), hash,
         [this, blocked, slot, gen](logos::AsyncResult<QString> res) {
-            if (!m_resendInFlight.isCurrent(slot) || gen != m_dataGen)
+            if (!m_resendInFlight.isCurrent(slot) || gen != m_dataGen || closing("resend"))
                 return endResend(slot);
             const QString status = parseObject(res.ok() ? res.value : QString())
                                        .value(QStringLiteral("status")).toString();
@@ -821,7 +872,7 @@ void EthWalletUiBackend::priceResend(const QJsonObject &blocked, quint64 slot, q
     const int chainId = blocked.value(QStringLiteral("chainId")).toInt();
     modules().eth_wallet_backend.suggest_feesAsyncResult(chainId,
         [this, blocked, slot, gen](logos::AsyncResult<QString> res) {
-            if (!m_resendInFlight.isCurrent(slot) || gen != m_dataGen)
+            if (!m_resendInFlight.isCurrent(slot) || gen != m_dataGen || closing("resend"))
                 return endResend(slot);
             const QString reply = res.ok() ? res.value : QString();
             const QString failure = QStringLiteral("resend nonce %1: %2")
@@ -881,7 +932,7 @@ void EthWalletUiBackend::endResend(quint64 slot, const QString &error)
 void EthWalletUiBackend::fetchTxDetails(QString hashHex)
 {
     quint64 slot = 0;
-    if (selectedAccount().isEmpty() || hashHex.isEmpty())
+    if (selectedAccount().isEmpty() || hashHex.isEmpty() || closing())
         return;
     if (!beginClaim(m_detailsInFlight, &slot, [this](bool on) { setTxDetailsLoading(on); }))
         return;
@@ -921,7 +972,7 @@ void EthWalletUiBackend::refreshVerifiedProxy()
     // modules-state budgets before answering when the proxy is not installed. The guard is
     // a DEADLINE: a callback that never fires must not wedge the probe shut for good.
     quint64 slot = 0;
-    if (!m_vpInFlight.take(kOneCallBudgetMs, &slot))
+    if (closing() || !m_vpInFlight.take(kOneCallBudgetMs, &slot))
         return;
     modules().eth_wallet_backend.verified_proxy_stateAsyncResult(
         [this, slot](logos::AsyncResult<QString> verdict) {
@@ -936,7 +987,7 @@ void EthWalletUiBackend::refreshVerifiedProxy()
 void EthWalletUiBackend::refreshPending()
 {
     quint64 slot = 0;
-    if (selectedAccount().isEmpty() || !m_pendingInFlight.take(kOneCallBudgetMs, &slot))
+    if (selectedAccount().isEmpty() || closing() || !m_pendingInFlight.take(kOneCallBudgetMs, &slot))
         return;
     const quint64 gen = m_dataGen;
     // ASYNC deliberately: a sweep spends eth_rpc's probe budget plus one receipt RPC per due
@@ -964,6 +1015,8 @@ void EthWalletUiBackend::chooseTokenSort(QString order)
     // Counted BEFORE the call: set_token_sort is synchronous into a `multi` backend, so it
     // pumps the event loop, and a listing issued under the previous order can land inside it
     // carrying that order back over the one just chosen.
+    if (closing("set_token_sort"))
+        return;
     ++m_sortChoiceGen;
     // Synchronous: it writes one string in the composer's settings and reaches no chain.
     // The rows are BUILT in that order, so both listings are re-read.
@@ -977,6 +1030,8 @@ void EthWalletUiBackend::chooseTokenSort(QString order)
 // it, and a view that inserted a row itself would show an order the next read undoes.
 bool EthWalletUiBackend::saveContact(QString address, QString name)
 {
+    if (closing("save_contact"))
+        return false;
     const QString reply = modules().eth_wallet_backend.save_contact(address, name);
     if (!replyOk(reply)) {
         setContactsError(replyError(reply));
@@ -989,6 +1044,8 @@ bool EthWalletUiBackend::saveContact(QString address, QString name)
 
 void EthWalletUiBackend::forgetContact(QString address)
 {
+    if (closing("forget_contact"))
+        return;
     const QString reply = modules().eth_wallet_backend.forget_contact(address);
     if (!replyOk(reply)) {
         setContactsError(replyError(reply));
@@ -1000,7 +1057,11 @@ void EthWalletUiBackend::forgetContact(QString address)
 
 void EthWalletUiBackend::loadContacts()
 {
+    if (closing())
+        return;
     const QString reply = modules().eth_wallet_backend.list_contacts();
+    if (closing())
+        return;
     // A failed read KEEPS the book that is on screen, exactly as the account names do: an
     // empty picker tab is indistinguishable from "you have no contacts", and it is not that.
     // Locked is the exception: what was read under the key goes with it.
@@ -1052,7 +1113,8 @@ void EthWalletUiBackend::priceIntentReview()
 {
     const QJsonObject review = parseObject(intentSendJson());
     const QString forRequest = review.value(QStringLiteral("requestId")).toString();
-    if (forRequest.isEmpty() || review.contains(QStringLiteral("fee")) || review.contains(QStringLiteral("feeError")))
+    if (forRequest.isEmpty() || review.contains(QStringLiteral("fee")) || review.contains(QStringLiteral("feeError"))
+        || closing())
         return;
     // One at a time. The one under way prices this review as it lands, or as it lapses.
     if (m_intentPriceInFlight.busy())
@@ -1110,6 +1172,8 @@ void EthWalletUiBackend::finishIntentPricing(quint64 slot, const QString &reply)
 
 void EthWalletUiBackend::acceptIntentSend(QString requestId)
 {
+    if (closing("an app's send"))
+        return;
     const QJsonObject review = parseObject(intentSendJson());
     // Only the review on screen, once it is priced: Send names what the person read.
     if (review.isEmpty() || review.value(QStringLiteral("requestId")).toString() != requestId
@@ -1168,8 +1232,16 @@ void EthWalletUiBackend::acceptIntentSend(QString requestId)
             // The submission already ended, with no answer in time: its asker heard `timeout`.
             // A send the sender took anyway is followed by nobody, so it is withdrawn.
             if (!m_deliveries.submits(ticket)) {
-                if (replyOk(reply))
-                    QTimer::singleShot(0, this, [this, reply] { withdrawLateSend(reply); });
+                if (replyOk(reply)) {
+                    // Held from now, if the app is closing: the turn below runs before it's gone.
+                    if (m_unloading)
+                        ++m_unloadCalls;
+                    QTimer::singleShot(0, this, [this, reply, held = m_unloading] {
+                        withdrawLateSend(reply);
+                        if (held)
+                            unloadCallDone();
+                    });
+                }
                 return;
             }
             // No reply after the call may have reached the sender is not a refusal: the sender may
@@ -1260,6 +1332,23 @@ void EthWalletUiBackend::withdrawLateSend(const QString &reply)
     const QString id = parseObject(reply).value(QStringLiteral("requestId")).toString();
     if (id.isEmpty())
         return;
+    // The app is closing: no synchronous call now, and the unload waits for this one.
+    if (m_unloading) {
+        if (!isContextReady())
+            return;
+        ++m_unloadCalls;
+        modules().eth_wallet_backend.cancel_sendAsyncResult(id,
+            [this, id](logos::AsyncResult<QString> r) {
+                if (sendPolled(r.ok() ? r.value : QString()).settled)
+                    qInfo().noquote() << "eth_wallet_ui: send" << id << "taken as the app closed is withdrawn";
+                else
+                    qWarning().noquote() << "eth_wallet_ui: send" << id << "taken as the app closed was not withdrawn:"
+                                         << (r.ok() ? replyError(r.value) : QString::fromStdString(r.error.code));
+                unloadCallDone();
+            },
+            Timeout(kUnloadCallMs));
+        return;
+    }
     // Refused once its broadcast is claimed: a signer approved it in the meantime.
     const QString r = modules().eth_wallet_backend.cancel_send(id);
     if (sendPolled(r).settled)
@@ -1412,6 +1501,8 @@ void EthWalletUiBackend::answerSettledDelivery(const QString &requestId)
 void EthWalletUiBackend::askThrough(IntentAsk &ask, const QString &intent, const QJsonObject &params,
                                     const QJsonObject &opened, const Publish &publish)
 {
+    if (closing(intent.toUtf8().constData()))
+        return;
     withdraw(ask.begin(opened));
     publish(ask.state(QStringLiteral("asking")));
     if (!isContextReady()) {
@@ -1437,7 +1528,7 @@ void EthWalletUiBackend::askThrough(IntentAsk &ask, const QString &intent, const
 void EthWalletUiBackend::fetchIntentResult(IntentAsk &ask, const QString &handle, const Publish &publish,
                                            int attempt)
 {
-    if (handle.isEmpty() || handle != ask.handle || !isContextReady())
+    if (handle.isEmpty() || handle != ask.handle || !isContextReady() || closing())
         return;
     modules().bind_intents(kIntentsModule).resultAsyncResult(handle, ask.receipt,
         [this, &ask, handle, publish, attempt](logos::AsyncResult<QString> reply) {
@@ -1463,9 +1554,13 @@ LogosShutdown EthWalletUiBackend::aboutToUnload()
     // Done once every delivery taken has had its answer's reply (each call has a Timeout, so
     // this is bounded), a delivery taken from now on included, and each withdrawal its own.
     m_unloading = true;
+    // Nothing new starts from here: no poll, no read, no send (closing()).
+    for (QTimer *t : {&m_accountsPoll, &m_sendPoll, &m_pendingPoll, &m_vpPoll, &m_quotePoll})
+        t->stop();
     ++m_unloadCalls;  // this call's own, until everything below is on its way
     const IntentDeliveries::Unloaded held = m_deliveries.unload();
     m_deliveredAt.clear();
+    setIntentSendJson(QString());
     respondIntent(held.declined, false, QJsonObject{}, QStringLiteral("cancelled"));
     respondIntent(held.unknown, false, QJsonObject{}, QStringLiteral("timeout"));
     if (!held.sending.isEmpty() && isContextReady()) {
@@ -1527,7 +1622,8 @@ void EthWalletUiBackend::finishUnloadIfDone()
 
 void EthWalletUiBackend::withdraw(const IntentAsk::Open &open)
 {
-    if (open.handle.isEmpty() || !isContextReady())
+    // Closing, the unload withdrew every ask already.
+    if (open.handle.isEmpty() || !isContextReady() || closing())
         return;
     modules().bind_intents(kIntentsModule).cancelAsyncResult(open.handle, open.receipt,
         [](logos::AsyncResult<QString>) {}, Timeout(kIntentsCallMs));
@@ -1562,7 +1658,7 @@ void EthWalletUiBackend::setApprovalHandle(const QString &handle)
     if (!pendingApprovalHandle().isEmpty())
         withdraw(m_approvalAsk.drop());
     setPendingApprovalHandle(handle);
-    if (handle.isEmpty())
+    if (handle.isEmpty() || closing())
         return;
     askThrough(m_approvalAsk, QStringLiteral("evm.signing.approve"),
                QJsonObject{{QStringLiteral("handle"), handle}},

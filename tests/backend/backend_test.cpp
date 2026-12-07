@@ -43,9 +43,9 @@ class BackendTest : public QObject {
         return out;
     }
     // A delivery the backend refuses at once (no calls): its answer goes out on the next turn.
-    void refusedDelivery(const QString &dispatch) {
+    void refusedDelivery(const QString &dispatch, const QString &code = QStringLiteral("bad_request")) {
         QCOMPARE(b->deliver(dispatch, kIntent, "{}", "probe_backend"), QStringLiteral("{\"ok\":true}"));
-        QTRY_COMPARE_WITH_TIMEOUT(answersTo(dispatch), QStringList{"bad_request"}, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(answersTo(dispatch), QStringList{code}, 5000);
     }
     // A delivery under review on screen.
     void reviewed(const QString &dispatch) {
@@ -145,6 +145,118 @@ private slots:
         intents().releaseResponds();
         QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
         QCOMPARE(intents().responds.size(), 3);
+    }
+
+    // ---- nothing new starts once the app is closing ----
+
+    // The send poll, the verdict poll and the others stop: a tick after the unload began used to
+    // read on, and a settled send's refresh went out to every module.
+    void noPollRunsDuringTheUnload() {
+        start();
+        wallet().answer("send", "{\"ok\":true,\"requestId\":\"r1\",\"handle\":\"h1\"}");
+        wallet().answer("send_status", "{\"ok\":true,\"status\":\"awaitingApproval\",\"final\":false}");
+        b->submitSend("{\"to\":\"0x2222222222222222222222222222222222222222\",\"value\":\"1\"}");
+        QCOMPARE(b->pendingRequestId(), QStringLiteral("r1"));
+        QTRY_VERIFY_WITH_TIMEOUT(wallet().count("send_status") > 0, 5000);
+        intents().holdResponds = true;
+        refusedDelivery("d20", "failed");  // busy: holds the unload open
+        QCOMPARE(unload(), async());
+        const int before = wallet().calls.size();
+        QTest::qWait(5500);
+        QStringList after;
+        for (int i = before; i < wallet().calls.size(); ++i) after << wallet().calls.at(i).method;
+        QCOMPARE(after, QStringList());
+        intents().releaseResponds();
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+    }
+
+    // Events from eth_wallet_backend, and the view's own slots, start nothing either.
+    void eventsAndSlotsStartNothingDuringTheUnload() {
+        start();
+        intents().holdResponds = true;
+        refusedDelivery("d21");
+        QCOMPARE(unload(), async());
+        const int before = wallet().calls.size();
+        const int senderBefore = m->tx_sender_module.calls.size();
+        wallet().balancesUpdated(QString());
+        wallet().accountsChanged(1);
+        wallet().networksChanged(1);
+        wallet().txStatusChanged(QStringLiteral("0xaa"));
+        wallet().sendStatusChanged(QStringLiteral("r1"));
+        b->refresh();
+        b->selectChain(1);
+        b->refreshAccounts();
+        b->refreshPending();
+        b->refreshVerifiedProxy();
+        b->submitSend("{\"to\":\"0x2222222222222222222222222222222222222222\",\"value\":\"1\"}");
+        b->quote("{\"to\":\"0x2222222222222222222222222222222222222222\",\"value\":\"1\"}");
+        b->askManageAccounts();
+        QTest::qWait(300);
+        QStringList after;
+        for (int i = before; i < wallet().calls.size(); ++i) after << wallet().calls.at(i).method;
+        QCOMPARE(after, QStringList());
+        QCOMPARE(m->tx_sender_module.calls.size(), senderBefore);
+        QCOMPARE(intents().requests, QStringList());
+    }
+
+    // A Send pressed as the app closes sends nothing, and still ends the view's wait: the review
+    // waits for sendSubmitting to come down, which a refusal before it went up never said.
+    void aSendRefusedAsTheAppClosesEndsTheViewsWait() {
+        start();
+        intents().holdResponds = true;
+        refusedDelivery("d24");
+        QCOMPARE(unload(), async());
+        QSignalSpy submitting(b, SIGNAL(sendSubmittingChanged(bool)));
+        b->submitSend("{\"to\":\"0x2222222222222222222222222222222222222222\",\"value\":\"1\"}");
+        QCOMPARE(submitting.size(), 2);
+        QCOMPARE(submitting.at(0).at(0).toBool(), true);
+        QCOMPARE(submitting.at(1).at(0).toBool(), false);
+        QCOMPARE(b->sendSubmitting(), false);
+        QCOMPARE(wallet().count("send"), 0);
+    }
+
+    // A refresh whose read is out when the unload begins goes no further.
+    void aReadOutWhenTheUnloadBeginsGoesNoFurther() {
+        start();
+        intents().holdResponds = true;
+        refusedDelivery("d22");
+        int before = -1, shutdown = -1;
+        wallet().answers["list_networks"] = [this, &before, &shutdown](const QVariantList &) {
+            if (before < 0) {
+                shutdown = unload();
+                before = wallet().calls.size();
+            }
+            return kNetworks;
+        };
+        b->refresh();
+        QCOMPARE(shutdown, async());
+        QTest::qWait(300);
+        QStringList after;
+        for (int i = before; i < wallet().calls.size(); ++i) after << wallet().calls.at(i).method;
+        QCOMPARE(after, QStringList());
+    }
+
+    // The sender takes a send after the app began closing, its review already answered: it is
+    // withdrawn without a synchronous call, and the unload waits for that withdrawal.
+    void aSendTakenDuringTheUnloadIsWithdrawnAndWaitedFor() {
+        start();
+        reviewed("d23");
+        m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
+        QTRY_VERIFY_WITH_TIMEOUT(parse(b->intentSendJson()).contains("fee"), 5000);
+        m->tx_sender_module.hold << QStringLiteral("send");
+        m->tx_sender_module.answer("send", "{\"ok\":true,\"requestId\":\"r9\",\"handle\":\"h9\"}");
+        b->acceptIntentSend("d23");
+        QCOMPARE(m->tx_sender_module.count("send"), 1);
+        wallet().hold << QStringLiteral("cancel_send_async");
+        QCOMPARE(unload(), async());
+        QTRY_COMPARE_WITH_TIMEOUT(answersTo("d23"), QStringList{"timeout"}, 5000);
+        m->tx_sender_module.release();
+        QTRY_COMPARE_WITH_TIMEOUT(wallet().count("cancel_send_async"), 1, 5000);
+        QCOMPARE(wallet().count("cancel_send"), 0);
+        QTest::qWait(200);
+        QVERIFY(!finished);
+        wallet().release();
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
     }
 
     // ---- answers outside an unload, unchanged ----

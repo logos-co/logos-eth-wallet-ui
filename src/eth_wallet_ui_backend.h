@@ -147,6 +147,9 @@ private:
 
     /// Surface a backend refusal verbatim on the wallet's own error line.
     bool failed(const QString &reply, const QString &context);
+    /// True once the app is closing: nothing new starts, no read, poll, send or ask. A `what`
+    /// that would have started is logged.
+    bool closing(const char *what = nullptr) const;
 
     /// Check a delivered request and, when it passes, put it up for review and price it.
     void openIntentReview(const QString &requestJson, const QString &dispatch);
