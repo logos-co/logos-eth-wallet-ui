@@ -1,6 +1,7 @@
 // Send, reviewed. The Send page's fee figures are the kit's rows, its Send opens a review that
-// names what the signer will be asked, and only the review's Confirm submits the form. The
-// Advanced fields send both fee fields or neither.
+// names what the signer will be asked, and only the review's Confirm submits the form. Every
+// way a submit ends gives the review back: taken, refused with words, refused with none, and
+// the backend gone. The Advanced fields send both fee fields or neither.
 import QtQuick
 
 Item {
@@ -38,6 +39,14 @@ Item {
         return hit || ({ text: "<missing>", value: "<missing>", enabled: "<missing>" })
     }
     function form() { return find(view.item, "sendForm") }
+    function review() { return find(view.item, "sendReviewDialog") }
+    // The review given back: not busy, its Back and Confirm live, the Send page's spinner gone.
+    function givenBack(how) {
+        check(how + ": the review is no longer busy", review().busy, false)
+        check("...its Back works", inDialog("sendReviewDialog", "sendReviewCancel").enabled, true)
+        check("...its Confirm comes back", inDialog("sendReviewDialog", "sendReviewConfirm").enabled, true)
+        check("...and the Send page's spinner is gone", inSend("sendSubmitSpinner").visible, false)
+    }
 
     // prepare_send's reply for 0.25 ETH to `friend`, as the wallet backend relays it.
     readonly property var quote: ({ ok: true, chainId: 11155111, from: probe.me, to: probe.friend,
@@ -74,6 +83,8 @@ Item {
         property string quoteJson: "{}"
         property string quoteRequestJson: ""
         property string sendError: ""
+        // Up from submitSend() until the backend has answered it, as the backend keeps it.
+        property bool sendSubmitting: false
         property bool quoteStale: false
         property string tokenSort: "alpha"
         property string pendingRequestId: ""
@@ -92,7 +103,7 @@ Item {
         property string resendReviewJson: ""
         function quote(r) {}
         function setQuoteAutoRefresh(on) {}
-        function submitSend(r) { probe.submitted = probe.submitted.concat([r]) }
+        function submitSend(r) { probe.submitted = probe.submitted.concat([r]); sendSubmitting = true }
         function cancelSend() {}
         function selectAccount(a) {}
         function chooseTokenSort(o) {}
@@ -153,11 +164,55 @@ Item {
                 inDialog("sendReviewDialog", "sendReviewConfirm").clicked()
                 check("Confirm submits the form on screen, once", JSON.stringify(probe.submitted),
                       JSON.stringify([form().formRequest]))
+                check("the review waits while the backend has it", review().busy, true)
+                check("...its Confirm off", inDialog("sendReviewDialog", "sendReviewConfirm").enabled, false)
                 fake.sendError = "insufficient funds for gas * price + value"
+                fake.sendSubmitting = false
             } else if (probe.phase === 4) {
                 check("a refusal stays in the review, beside its reason", inDialog("sendReviewDialog", "sendReviewError").text,
                       "insufficient funds for gas * price + value")
                 check("...and Confirm comes back for another try", inDialog("sendReviewDialog", "sendReviewConfirm").enabled, true)
+
+                console.log("")
+                console.log("a refusal with no words gives the review back too: the selection moved")
+                console.log("under the send, and its refusal went with the account it was worded for")
+                inDialog("sendReviewDialog", "sendReviewConfirm").clicked()
+                fake.sendError = ""
+            } else if (probe.phase === 5) {
+                check("the review waits on the second submit", review().busy, true)
+                fake.sendSubmitting = false
+            } else if (probe.phase === 6) {
+                givenBack("refused with no words")
+                check("...and says nothing it wasn't told", inDialog("sendReviewDialog", "sendReviewError").text, "")
+
+                console.log("")
+                console.log("a refusal in the words already on the backend changes nothing else: busy")
+                fake.sendError = "Busy: a send is already being handed over or is waiting on a signer"
+            } else if (probe.phase === 7) {
+                inDialog("sendReviewDialog", "sendReviewConfirm").clicked()
+                check("the review waits on the third submit", review().busy, true)
+                fake.sendSubmitting = false
+            } else if (probe.phase === 8) {
+                givenBack("refused as busy, in the same words")
+                check("...and says why", inDialog("sendReviewDialog", "sendReviewError").text,
+                      "a send is already being handed over or is waiting on a signer")
+
+                console.log("")
+                console.log("the backend gone while it had the submit: nothing is left to end it")
+                fake.sendError = ""
+                inDialog("sendReviewDialog", "sendReviewConfirm").clicked()
+                check("the review waits on the fourth submit", review().busy, true)
+                view.item.ready = false
+            } else if (probe.phase === 9) {
+                check("the backend gone: the review is no longer busy", review().busy, false)
+                check("...its Back works", inDialog("sendReviewDialog", "sendReviewCancel").enabled, true)
+                check("...and the Send page's spinner is gone", inSend("sendSubmitSpinner").visible, false)
+                fake.sendSubmitting = false
+                view.item.ready = true
+            } else if (probe.phase === 10) {
+                givenBack("the backend back")
+                inDialog("sendReviewDialog", "sendReviewCancel").clicked()
+                check("Back puts the review away", review().visible, false)
 
                 console.log("")
                 console.log("a lone priority fee goes out with the max fee the quote suggested")

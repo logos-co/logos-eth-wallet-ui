@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 
 // The generated umbrella carrying `struct LogosModules` — without it `modules()` is an
 // incomplete type and every dependency call fails to compile.
@@ -651,11 +652,21 @@ void EthWalletUiBackend::setQuoteAutoRefresh(bool on)
 
 void EthWalletUiBackend::submitSend(QString requestJson)
 {
+    // Up until this call returns, whatever it comes to, so the review waiting on it always
+    // hears the end: a refusal can leave nothing else changed. `send` below is SYNC and
+    // dispatches queued events inline, so a submit, or an intent's send, can arrive inside it;
+    // a submit finding it up is refused and leaves it to the one in progress.
+    const bool another = sendSubmitting();
+    setSendSubmitting(true);
+    const auto over = qScopeGuard([this, another] {
+        if (!another)
+            setSendSubmitting(false);
+    });
     ScopedState s = scopeSnapshot();
     // One send at a time, whoever asked for it: the wallet follows one pending send, and a
     // second would leave the first unwatched. Checked here, not only in the view, whose copy
     // of what is pending lags.
-    if (m_sendSubmitting || !pendingRequestId().isEmpty() || !m_deliveries.submitting.isEmpty()) {
+    if (another || !pendingRequestId().isEmpty() || !m_deliveries.submitting.isEmpty()) {
         s.sendError = QStringLiteral("Busy: a send is already being handed over or is waiting on a signer");
         publishScope(s);
         return;
@@ -665,9 +676,7 @@ void EthWalletUiBackend::submitSend(QString requestJson)
     // The witness is taken before the call, exactly as loadNetwork's is: `send` is SYNC into a
     // multi module, so it dispatches queued events inline and the selection can move inside it.
     const quint64 gen = m_dataGen;
-    m_sendSubmitting = true;
     const QString reply = modules().eth_wallet_backend.send(requestJson, nullptr, Timeout(kSendCallBudgetMs));
-    m_sendSubmitting = false;
     ScopedState after = scopeSnapshot();
     const SendApplied sent = applySend(after, reply, selectionHeld(gen));
     if (sent.accepted)
@@ -1015,7 +1024,7 @@ void EthWalletUiBackend::openIntentReview(const QString &requestJson, const QStr
     // Busy while a send waits on a signer, and while one is being handed over (the review on
     // screen, or the wallet's own): a delivery displacing the review then would be told
     // `cancelled` about a send that goes out.
-    const bool busy = !pendingRequestId().isEmpty() || !m_deliveries.submitting.isEmpty() || m_sendSubmitting;
+    const bool busy = !pendingRequestId().isEmpty() || !m_deliveries.submitting.isEmpty() || sendSubmitting();
     const IntentSendChecked checked = checkIntentSend(requestJson, shown(), held, allowedChains, busy);
     if (!checked.ok) {
         // Answered from here, and the review on screen stays: nothing of it reached the human.
@@ -1139,7 +1148,7 @@ void EthWalletUiBackend::acceptIntentSend(QString requestId)
         toJsonCompact(QJsonObject{{QStringLiteral("requestId"), review.value(QStringLiteral("requestId"))},
                                   {QStringLiteral("requester"), review.value(QStringLiteral("requester"))},
                                   {QStringLiteral("params"), review}}),
-        shown(), held, allowedChains, !pendingRequestId().isEmpty() || m_sendSubmitting);
+        shown(), held, allowedChains, !pendingRequestId().isEmpty() || sendSubmitting());
     if (!checked.ok) {
         m_intentSendInFlight.release(slot);
         m_deliveries.submitFailed(ticket);

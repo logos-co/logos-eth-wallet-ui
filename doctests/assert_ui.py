@@ -362,12 +362,12 @@ print("   entry (the verdict can have moved since the last quote, so entering re
 sites = [l.strip() for l in send.splitlines()
          if "reprice" in l and not l.strip().startswith("//")]
 check("the re-price hangs off the request and the entry, nowhere else", len(sites), 3)
-# `sendSubmitting` JOINED this binding rather than replacing anything in it: the gap between
+# `sendBusy` JOINED this binding rather than replacing anything in it: the gap between
 # the click and the shell's chooser is real work with the form still up, and a second click
 # in it would price and reserve a nonce twice.
 check("and Submit is armed by a quote that priced THIS form, and disarmed by a click in flight",
       qml_binding("sendSubmitButton", "enabled"),
-      "enabled: root.ready && !root.sendPending && !root.sendSubmitting "
+      "enabled: root.ready && !root.sendPending && !root.sendBusy "
       "&& sendForm.q.ok === true && advanced.error.length === 0")
 print("   Send opens the review; only the review's Confirm submits, and it submits the form")
 check("Send opens the review rather than submitting",
@@ -839,14 +839,16 @@ check("...and Send starts only while the whole submission, to its lapse, fits be
       "deliveryCanStillSend(at->elapsed(), kOneSendCallBudgetMs + 1)" in accept, True)
 print("   one send at a time across the wallet's own Send and another app's")
 check("submitSend refuses while any send is being handed over or waits on a signer",
-      in_order(fn_body("submitSend"), "m_sendSubmitting || !pendingRequestId().isEmpty()",
+      in_order(fn_body("submitSend"), "another || !pendingRequestId().isEmpty()",
                "!m_deliveries.submitting.isEmpty()", "return;", ".send(requestJson"), True)
-check("...and marks its own sync send, which dispatches events inline",
-      in_order(fn_body("submitSend"), "m_sendSubmitting = true", ".send(requestJson", "m_sendSubmitting = false"),
+check("...and holds sendSubmitting up until it returns, however it ends, its sync send included",
+      in_order(fn_body("submitSend"), "const bool another = sendSubmitting();", "setSendSubmitting(true);",
+               "qScopeGuard", "if (!another)", "setSendSubmitting(false);", "ScopedState s = scopeSnapshot();",
+               ".send(requestJson"),
       True)
 check("an app's Send is refused while the wallet's own is being handed over",
-      "!pendingRequestId().isEmpty() || m_sendSubmitting" in accept
-      and "m_sendSubmitting" in fn_body("openIntentReview"), True)
+      "!pendingRequestId().isEmpty() || sendSubmitting()" in accept
+      and "sendSubmitting()" in fn_body("openIntentReview"), True)
 print("   the sync calls on a pending send stand down if it settled inside them")
 check("withdrawPendingSend checks the send it asked about after the call",
       in_order(fn_body("withdrawPendingSend"), "const QString id = pendingRequestId()", "cancel_send(id)",

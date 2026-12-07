@@ -257,9 +257,6 @@ private:
     InFlight m_intentPriceInFlight;
     /// The request id the pricing under way is for. Empty once it has ended.
     QString m_intentPricingFor;
-    /// The wallet's own send is being handed to the backend. `send` is SYNC and dispatches
-    /// queued events inline, so an intent's send could start inside it.
-    bool m_sendSubmitting = false;
     IntentAsk m_handoffAsk;
     IntentAsk m_unlockAsk;
     IntentAsk m_approvalAsk;
