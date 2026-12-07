@@ -864,7 +864,12 @@ check("aboutToUnload answers the deliveries it holds, from the deliveries' own r
       in_order(unload, "m_deliveries.unload()", 'respondIntent(held.declined, false, QJsonObject{}, QStringLiteral("cancelled")',
                'respondIntent(held.unknown, false, QJsonObject{}, QStringLiteral("timeout")'), True)
 check("...withdraws a send waiting on a signer, and answers from how that went",
-      in_order(unload, "cancel_sendAsyncResult(requestId", "answerFromOutcome(", "respondIntent(dispatch, a.ok"), True)
+      in_order(unload, "endSendOnUnload(requestId", "answerFromOutcome(", "respondIntent(dispatch, a.ok"), True)
+check("...reading it first, so one approved just before is broadcast, and withdrawing only one the read says still waits",
+      in_order(code[code.find("EthWalletUiBackend::endSendOnUnload("):code.find("EthWalletUiBackend::declineIntentSend(")],
+               "if (m_unloaded", "send_statusAsyncResult(requestId",
+               "QLatin1String(\"awaitingApproval\")", "if (!waiting || m_unloaded",
+               "cancel_sendAsyncResult(requestId"), True)
 check("...withdraws each ask it made",
       "for (IntentAsk *ask : {&m_handoffAsk, &m_unlockAsk, &m_approvalAsk})" in unload
       and "withdrawOnUnload(ask->drop())" in unload, True)
@@ -873,7 +878,7 @@ check("...and one whose handle comes after it: a request is held until its reply
                "withdraw(stale)")
       and in_order(fn_body("withdraw"), "if (m_unloading)", "withdrawOnUnload(open)", "return;"), True)
 check("...and the wallet's own send waiting on a signer, once: not the one it withdraws for an app",
-      in_order(unload, "cancel_sendAsyncResult(requestId", "const QString own = pendingRequestId();",
+      in_order(unload, "endSendOnUnload(requestId", "const QString own = pendingRequestId();",
                "own != held.sendRequestId", "withdrawLateSend(own)"), True)
 check("...sends an answer waiting to be retried at once",
       in_order(unload, "std::exchange(m_answerRetries, {})", "sendIntentAnswer(it.key()"), True)

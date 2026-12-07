@@ -40,8 +40,8 @@ constexpr int kAnswerRetryMs = 2000;
 // Each call made as the app closes: short, as the host waits for them only a little while.
 constexpr int kUnloadCallMs = 2000;
 // The host waits 10 s for an Asynchronous unload (kUnloadGraceMs, Basecamp and logos_host), then
-// tears the backend down. The unload ends inside that, whatever is still out, with room for the
-// host's coarse timer and the hops between the host's clock and this one.
+// tears the backend down. The unload ends inside that, whatever is still out, with room for
+// timer slack and the host's own teardown.
 constexpr int kUnloadBudgetMs = 8000;
 } // namespace
 
@@ -1309,10 +1309,9 @@ void EthWalletUiBackend::acceptIntentSend(QString requestId)
             if (!m_deliveredAt.contains(dispatch)) {
                 m_deliveries.settled(sent.requestId);
                 settle(dispatch);
-                withdrawSoon([this, id = sent.requestId] {
-                    if (m_unloading)
-                        withdrawLateSend(id);
-                    else
+                // Closing by then, the unload ends it as the wallet's pending send.
+                withdrawSoon([this] {
+                    if (!m_unloading)
                         withdrawPendingSend(false);
                 });
                 return;
@@ -1370,26 +1369,19 @@ void EthWalletUiBackend::withdrawLateSend(const QString &id)
 {
     if (id.isEmpty())
         return;
-    // The app is closing: no synchronous call now, and the unload waits for this one. Once the
-    // unload is done the host may be tearing the backend down, so nothing more starts.
+    // The app is closing: no synchronous call now, and the unload waits for this one.
     if (m_unloading) {
-        if (m_unloaded) {
-            qWarning().noquote() << "eth_wallet_ui: send" << id << "taken after the app closed is not withdrawn";
-            return;
-        }
-        if (!isContextReady())
-            return;
-        ++m_unloadCalls;
-        modules().eth_wallet_backend.cancel_sendAsyncResult(id,
-            [this, id](logos::AsyncResult<QString> r) {
-                if (sendPolled(r.ok() ? r.value : QString()).settled)
-                    qInfo().noquote() << "eth_wallet_ui: send" << id << "withdrawn as the app closed";
-                else
-                    qWarning().noquote() << "eth_wallet_ui: send" << id << "not withdrawn as the app closed:"
-                                         << (r.ok() ? replyError(r.value) : QString::fromStdString(r.error.code));
-                unloadCallDone();
-            },
-            Timeout(unloadCallMs()));
+        endSendOnUnload(id, [id](const QString &reply) {
+            const SendPolled ended = sendPolled(reply);
+            if (ended.settled)
+                qInfo().noquote() << "eth_wallet_ui: send" << id << "ended"
+                                  << ended.outcome.value(QStringLiteral("status")).toString() << "as the app closed";
+            else
+                qWarning().noquote() << "eth_wallet_ui: send" << id << "left as it is as the app closed:"
+                                     << (reply.isEmpty() ? QStringLiteral("not read, or no reply")
+                                         : replyOk(reply) ? parseObject(reply).value(QStringLiteral("status")).toString()
+                                                          : replyError(reply));
+        });
         return;
     }
     // Refused once its broadcast is claimed: a signer approved it in the meantime.
@@ -1399,6 +1391,42 @@ void EthWalletUiBackend::withdrawLateSend(const QString &id)
     else
         qWarning().noquote() << "eth_wallet_ui: send" << id << "taken after its review ended was not withdrawn:"
                              << replyError(r);
+}
+
+void EthWalletUiBackend::endSendOnUnload(const QString &requestId, std::function<void(const QString &)> ended)
+{
+    // Once the unload is done the host may be tearing the backend down: nothing more starts.
+    if (m_unloaded || !isContextReady()) {
+        ended(QString());
+        return;
+    }
+    // Read first: a read is what broadcasts an approved send, if its approval, signatures and the
+    // verified-proxy gate all pass within the read. A send the read reports still pending
+    // (awaitingApproval: waiting on a signer, or approved but held by the gate) is withdrawn:
+    // nothing would poll it once the app is gone. One the read got no answer about may be on its
+    // way out, since the sender goes on whatever this call's Timeout, and one it refused without
+    // finality may not be: both are left as they are, holding their nonces (sender #18).
+    ++m_unloadCalls;
+    modules().eth_wallet_backend.send_statusAsyncResult(requestId,
+        [this, requestId, ended](logos::AsyncResult<QString> r) {
+            const QString reply = r.ok() ? r.value : QString();
+            const QJsonObject o = parseObject(reply);
+            const bool waiting = replyOk(reply) && !o.value(QStringLiteral("final")).toBool()
+                && o.value(QStringLiteral("status")).toString() == QLatin1String("awaitingApproval");
+            if (!waiting || m_unloaded || !isContextReady()) {
+                ended(reply);
+            } else {
+                ++m_unloadCalls;
+                modules().eth_wallet_backend.cancel_sendAsyncResult(requestId,
+                    [this, ended](logos::AsyncResult<QString> c) {
+                        ended(c.ok() ? c.value : QString());
+                        unloadCallDone();
+                    },
+                    Timeout(unloadCallMs()));
+            }
+            unloadCallDone();
+        },
+        Timeout(unloadCallMs()));
 }
 
 void EthWalletUiBackend::declineIntentSend(QString requestId)
@@ -1596,9 +1624,9 @@ LogosShutdown EthWalletUiBackend::aboutToUnload()
 {
     // The review on screen is declined, a send still being handed over is not known, and one
     // waiting on a signer is withdrawn (nothing polls it once the app is gone) and answered from
-    // that. So is the wallet's own send waiting on a signer: only a poll broadcasts it, so even
-    // approved it would never go out, and it would hold its nonce. Each ask this app made is
-    // withdrawn. An answer waiting to be sent again goes now.
+    // that. So is the wallet's own: only a poll broadcasts it, so once the app is gone it would
+    // never go out and would hold its nonce. Each is read once first (endSendOnUnload()), which
+    // broadcasts one approved meanwhile. Each ask this app made is withdrawn. An answer waiting to be sent again goes now.
     // Done once every delivery taken has had its answer's reply, a delivery taken from now on
     // included, each withdrawal its own, and each send or ask still out its reply (holdCleanup());
     // or at kUnloadBudgetMs, with whatever is still out. A send the sender takes after that is
@@ -1616,21 +1644,17 @@ LogosShutdown EthWalletUiBackend::aboutToUnload()
     setIntentSendJson(QString());
     respondIntent(held.declined, false, QJsonObject{}, QStringLiteral("cancelled"));
     respondIntent(held.unknown, false, QJsonObject{}, QStringLiteral("timeout"));
-    if (!held.sending.isEmpty() && isContextReady()) {
+    if (!held.sending.isEmpty()) {
         const QString dispatch = held.sending;
         const QString requestId = held.sendRequestId;
-        modules().eth_wallet_backend.cancel_sendAsyncResult(requestId,
-            [this, dispatch, requestId](logos::AsyncResult<QString> r) {
-                // Refused once its broadcast is claimed: how it ends is not known from here.
-                const SendPolled withdrawn = sendPolled(r.ok() ? r.value : QString());
-                const IntentAnswer a = withdrawn.settled
-                    ? answerFromOutcome(toJsonCompact(withdrawn.outcome), requestId)
-                    : IntentAnswer{false, QJsonObject{}, QStringLiteral("timeout")};
-                respondIntent(dispatch, a.ok, a.result, a.error);
-            },
-            Timeout(unloadCallMs()));
-    } else {
-        respondIntent(held.sending, false, QJsonObject{}, QStringLiteral("timeout"));
+        endSendOnUnload(requestId, [this, dispatch, requestId](const QString &reply) {
+            // Being broadcast, or no answer: how it ends is not known from here.
+            const SendPolled ended = sendPolled(reply);
+            const IntentAnswer a = ended.settled
+                ? answerFromOutcome(toJsonCompact(ended.outcome), requestId)
+                : IntentAnswer{false, QJsonObject{}, QStringLiteral("timeout")};
+            respondIntent(dispatch, a.ok, a.result, a.error);
+        });
     }
     const QString own = pendingRequestId();
     if (!own.isEmpty() && own != held.sendRequestId)
@@ -1777,6 +1801,12 @@ void EthWalletUiBackend::respondIntent(const QString &dispatch, bool ok, const Q
 void EthWalletUiBackend::sendIntentAnswer(const QString &dispatch, bool ok, const QString &dataJson,
                                           const QString &error, int attempt)
 {
+    // The unload is done and the host may be tearing the backend down: nothing more starts.
+    if (m_unloaded) {
+        qWarning().noquote() << "eth_wallet_ui: the app has closed; no answer to" << dispatch;
+        settle(dispatch);
+        return;
+    }
     if (!isContextReady()) {
         qWarning().noquote() << "eth_wallet_ui: no intents_module to answer" << dispatch;
         settle(dispatch);

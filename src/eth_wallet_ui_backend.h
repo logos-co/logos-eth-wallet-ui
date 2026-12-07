@@ -163,9 +163,13 @@ private:
     /// known, so the review ends and its asker hears `timeout`.
     void intentSendUnanswered(quint64 ticket);
     /// A send nobody will follow: one the sender took after its submission had already ended,
-    /// or, as the app closes, the wallet's own still waiting on a signer. It is withdrawn; as the
-    /// app closes, asynchronously, and the unload waits for it.
+    /// or, as the app closes, the wallet's own pending one. It is withdrawn; as the app closes,
+    /// only if a read says it still waits on a signer (endSendOnUnload()).
     void withdrawLateSend(const QString &requestId);
+    /// As the app closes: read send `requestId` once, which broadcasts it if approved, and withdraw
+    /// it only if the read says it still waits on a signer; with no answer it is left as it is.
+    /// `ended` gets the last reply (empty for none); the unload waits for both calls.
+    void endSendOnUnload(const QString &requestId, std::function<void(const QString &reply)> ended);
     /// Run `withdrawal` on the next turn, out of a reply's stack; held until then (holdCleanup()).
     void withdrawSoon(std::function<void()> withdrawal);
     /// Something out may still leave a send or an ask to withdraw: the unload waits for it.

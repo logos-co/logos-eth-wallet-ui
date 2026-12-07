@@ -127,6 +127,7 @@ public:
     void verified_proxy_stateAsyncResult(Cb cb, Timeout) { callAsync("verified_proxy_state", {}, cb); }
     void refresh_pendingAsyncResult(const QString &a, Cb cb, Timeout) { callAsync("refresh_pending", {a}, cb); }
     void cancel_sendAsyncResult(const QString &id, Cb cb, Timeout) { callAsync("cancel_send_async", {id}, cb); }
+    void send_statusAsyncResult(const QString &id, Cb cb, Timeout) { callAsync("send_status_async", {id}, cb); }
 
     void onBalances_updated(std::function<void(QString)> cb) { balancesUpdated = std::move(cb); }
     void onSend_status_changed(std::function<void(QString)> cb) { sendStatusChanged = std::move(cb); }

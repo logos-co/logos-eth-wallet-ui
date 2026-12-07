@@ -62,6 +62,8 @@ private slots:
         wallet().answer("list_networks", kNetworks);
         wallet().answer("list_accounts", QStringLiteral("{\"ok\":true,\"accounts\":[\"%1\"]}").arg(kAccount));
         wallet().answer("list_contacts", "{\"ok\":true,\"contacts\":[]}");
+        // A pending send, read as the app closes: still waiting on a signer.
+        wallet().answer("send_status_async", "{\"ok\":true,\"status\":\"awaitingApproval\",\"final\":false}");
     }
     void cleanup() {
         delete b;
@@ -165,7 +167,8 @@ private slots:
         QTest::qWait(5500);
         QStringList after;
         for (int i = before; i < wallet().calls.size(); ++i) after << wallet().calls.at(i).method;
-        QCOMPARE(after, QStringList());
+        // Only the unload's own withdrawal of the pending send, after its read: no poll.
+        QCOMPARE(after, QStringList{"cancel_send_async"});
         intents().releaseResponds();
         QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
     }
@@ -330,10 +333,10 @@ private slots:
     }
 
     // A withdrawal queued just before the unload: intents_module started over while a send was
-    // with the sender, and the sender took it. The unload waits for the queued turn, which
-    // withdraws it asynchronously. It used to return Synchronous, and the turn, closing, did
-    // nothing.
-    void aWithdrawalQueuedBeforeTheUnloadIsWaitedFor() {
+    // with the sender, and the sender took it. The unload withdraws it, once and asynchronously;
+    // the queued turn, closing, leaves it to the unload. It used to return Synchronous, and the
+    // turn, closing, did nothing.
+    void aWithdrawalQueuedBeforeTheUnloadIsMadeOnce() {
         start();
         reviewed("d26");
         m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
@@ -345,9 +348,10 @@ private slots:
         QTest::qWait(100);
         m->tx_sender_module.release();  // the reply queues its withdrawal
         QCOMPARE(unload(), async());
-        QTRY_COMPARE_WITH_TIMEOUT(wallet().count("cancel_send_async"), 1, 5000);
-        QCOMPARE(wallet().count("cancel_send"), 0);
         QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+        QTest::qWait(200);
+        QCOMPARE(wallet().count("cancel_send_async"), 1);
+        QCOMPARE(wallet().count("cancel_send"), 0);
     }
 
     // An ask whose handle comes back during the unload: the unload waits for the reply and
@@ -448,12 +452,105 @@ private slots:
         QCOMPARE(b->pendingRequestId(), QStringLiteral("r20"));
         wallet().hold << QStringLiteral("cancel_send_async");
         QCOMPARE(unload(), async());
-        QCOMPARE(wallet().count("cancel_send_async"), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(wallet().count("cancel_send_async"), 1, 5000);
         QCOMPARE(wallet().calls.last().args.value(0).toString(), QStringLiteral("r20"));
         QCOMPARE(wallet().count("cancel_send"), 0);
         QVERIFY(!finished);
         wallet().release();
         QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+    }
+
+    // The wallet's own send, approved just before the app closes and not yet polled: the unload's
+    // read claims its broadcast, and it is not withdrawn. It used to be withdrawn, the approval lost.
+    void anOwnSendBeingBroadcastAsTheAppClosesIsLeftToGoOut() {
+        start();
+        wallet().answer("send", "{\"ok\":true,\"requestId\":\"r22\",\"handle\":\"h22\"}");
+        b->submitSend("{\"to\":\"0x2222222222222222222222222222222222222222\",\"value\":\"1\"}");
+        QCOMPARE(b->pendingRequestId(), QStringLiteral("r22"));
+        wallet().answer("send_status_async", "{\"ok\":true,\"status\":\"broadcasting\",\"final\":false}");
+        QCOMPARE(unload(), async());
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+        QCOMPARE(wallet().count("send_status_async"), 1);
+        QCOMPARE(wallet().count("cancel_send_async"), 0);
+    }
+
+    // Another app's send, approved and broadcast as the app closes: its asker hears it went out.
+    void anAppsSendBroadcastAsTheAppClosesIsAnsweredOk() {
+        start();
+        reviewed("d29");
+        m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
+        QTRY_VERIFY_WITH_TIMEOUT(parse(b->intentSendJson()).contains("fee"), 5000);
+        m->tx_sender_module.answer("send", "{\"ok\":true,\"requestId\":\"r23\",\"handle\":\"h23\"}");
+        b->acceptIntentSend("d29");
+        QTRY_COMPARE_WITH_TIMEOUT(b->pendingRequestId(), QStringLiteral("r23"), 5000);
+        wallet().answer("send_status_async",
+                        "{\"ok\":true,\"status\":\"broadcast\",\"final\":true,\"hash\":\"0xab\"}");
+        QCOMPARE(unload(), async());
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+        QCOMPARE(wallet().count("cancel_send_async"), 0);
+        QCOMPARE(answersTo("d29"), QStringList{"ok"});
+    }
+
+    // Another app's send whose read is still out at the deadline: the unload ends, and the read's
+    // late reply starts nothing, neither a withdrawal nor an answer.
+    void aSendReadLateAtTheDeadlineStartsNothing() {
+        start();
+        reviewed("d32");
+        m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
+        QTRY_VERIFY_WITH_TIMEOUT(parse(b->intentSendJson()).contains("fee"), 5000);
+        m->tx_sender_module.answer("send", "{\"ok\":true,\"requestId\":\"r24\",\"handle\":\"h24\"}");
+        b->acceptIntentSend("d32");
+        QTRY_COMPARE_WITH_TIMEOUT(b->pendingRequestId(), QStringLiteral("r24"), 5000);
+        wallet().hold << QStringLiteral("send_status_async");
+        QCOMPARE(unload(), async());
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 9000);
+        wallet().release();
+        QTest::qWait(200);
+        QCOMPARE(wallet().count("cancel_send_async"), 0);
+        QCOMPARE(answersTo("d32"), QStringList());
+        QCOMPARE(finishes, 1);
+    }
+
+    // The read gets no answer, or a refusal that isn't final: the send may be on its way out (the
+    // read is what broadcasts, and the sender goes on with it whatever the call's Timeout), so it
+    // is left as it is and its asker hears `timeout`. It used to be withdrawn, an approval with it.
+    void aSendTheReadIsUnsureAboutIsLeftAsItIs() {
+        for (const QString &read : {FakeModule::noReply(),
+                                    QStringLiteral("{\"ok\":false,\"error\":\"busy\",\"final\":false}")}) {
+            cleanup();
+            init();
+            qInfo() << "the read answers" << read;
+            start();
+            reviewed("d33");
+            m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
+            QTRY_VERIFY_WITH_TIMEOUT(parse(b->intentSendJson()).contains("fee"), 5000);
+            m->tx_sender_module.answer("send", "{\"ok\":true,\"requestId\":\"r25\",\"handle\":\"h25\"}");
+            b->acceptIntentSend("d33");
+            QTRY_COMPARE_WITH_TIMEOUT(b->pendingRequestId(), QStringLiteral("r25"), 5000);
+            wallet().answer("send_status_async", read);
+            QCOMPARE(unload(), async());
+            QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+            QCOMPARE(wallet().count("send_status_async"), 1);
+            QCOMPARE(wallet().count("cancel_send_async"), 0);
+            QCOMPARE(answersTo("d33"), QStringList{"timeout"});
+        }
+    }
+
+    // Another app's send whose broadcast is claimed as the app closes: how it ends is not known
+    // here, so its asker hears `timeout`, and it is not withdrawn.
+    void anAppsSendBeingBroadcastIsAnsweredTimeout() {
+        start();
+        reviewed("d34");
+        m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
+        QTRY_VERIFY_WITH_TIMEOUT(parse(b->intentSendJson()).contains("fee"), 5000);
+        m->tx_sender_module.answer("send", "{\"ok\":true,\"requestId\":\"r26\",\"handle\":\"h26\"}");
+        b->acceptIntentSend("d34");
+        QTRY_COMPARE_WITH_TIMEOUT(b->pendingRequestId(), QStringLiteral("r26"), 5000);
+        wallet().answer("send_status_async", "{\"ok\":true,\"status\":\"broadcasting\",\"final\":false}");
+        QCOMPARE(unload(), async());
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+        QCOMPARE(wallet().count("cancel_send_async"), 0);
+        QCOMPARE(answersTo("d34"), QStringList{"timeout"});
     }
 
     // Another app's send waiting on a signer is withdrawn once, for its asker: not again as the
