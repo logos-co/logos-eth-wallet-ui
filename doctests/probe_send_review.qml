@@ -166,6 +166,7 @@ Item {
                       JSON.stringify([form().formRequest]))
                 check("the review waits while the backend has it", review().busy, true)
                 check("...its Confirm off", inDialog("sendReviewDialog", "sendReviewConfirm").enabled, false)
+                check("...and its Back: the backend's answer ends it", inDialog("sendReviewDialog", "sendReviewCancel").enabled, false)
                 fake.sendError = "insufficient funds for gas * price + value"
                 fake.sendSubmitting = false
             } else if (probe.phase === 4) {

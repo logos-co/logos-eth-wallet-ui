@@ -6,10 +6,6 @@
 // menu and select in a phone-wide window is one too. Widened to 1180 px, the dialogs and
 // menus are not sheets. The window is the view's own, as Basecamp gives each app one, and
 // Theme.viewWidth follows it, as Basecamp's ThemeManager sets it.
-//
-// Not measured: the parts that are logos-evm-tx-kit's (the fee rows under Send, and the rows
-// of the three review dialogs). Their value column has no fill width, so it passes the edge
-// on a phone; that is the kit's to fix, at its pin in src/qml/kit/VERSION.
 import QtQuick
 import QtQuick.Controls
 import Logos.Theme
@@ -62,9 +58,18 @@ Window {
     }
     function v() { return view.item }
     function obj(name) { return find(view.item, name) }
-
-    // The logos-evm-tx-kit parts, which this view places and does not lay out.
-    readonly property var kitParts: ["sendFeeSummary"]
+    // The Send form filled in and priced, with the quote as the backend relays it.
+    function price() {
+        obj("toField").text = probe.friend
+        obj("amountField").text = "0.25"
+        fake.quoteRequestJson = obj("sendForm").formRequest
+        fake.quoteJson = JSON.stringify({ ok: true, chainId: 11155111, from: probe.me, to: probe.friend,
+            amount: "250000000000000000", amountExact: "0.25", amountSymbol: "ETH", token: null,
+            nativeSymbol: "ETH", nonce: 42, gasLimit: 21000, maxFeePerGas: "3171648910",
+            maxPriorityFeePerGas: "169400000", feeCeilingWeiDisplay: "0.00006", maxCostWeiDisplay: "0.25006",
+            feeSource: "feeHistory", replaces: null, route: "direct", feeRoute: "unknown" })
+    }
+    function unprice() { fake.quoteJson = "{}"; fake.quoteRequestJson = "" }
 
     // The outermost visible items whose right edge passes `top`'s, or the right edge of the
     // bordered box they sit in. A sideways scroller's content is its own.
@@ -82,7 +87,7 @@ Window {
             return one(it) + (p && p !== it ? " in " + one(p) : "")
         }
         function walk(it, limit, box) {
-            if (!it || !it.visible || it.width <= 0 || probe.kitParts.indexOf(it.objectName) >= 0)
+            if (!it || !it.visible || it.width <= 0)
                 return
             var right = it.mapToItem(null, 0, 0).x + it.width
             if (right > limit + 1) {
@@ -271,17 +276,10 @@ Window {
         // Priced: the kit's fee rows under the form are full, and must not widen the form.
         ["Send, priced", function () {
             v().selectTab(1)
-            obj("toField").text = probe.friend
-            obj("amountField").text = "0.25"
-            fake.quoteRequestJson = obj("sendForm").formRequest
-            fake.quoteJson = JSON.stringify({ ok: true, chainId: 11155111, from: probe.me, to: probe.friend,
-                amount: "250000000000000000", amountExact: "0.25", amountSymbol: "ETH", token: null,
-                nativeSymbol: "ETH", nonce: 42, gasLimit: 21000, maxFeePerGas: "3171648910",
-                maxPriorityFeePerGas: "169400000", feeCeilingWeiDisplay: "0.00006", maxCostWeiDisplay: "0.25006",
-                feeSource: "feeHistory", replaces: null, route: "direct", feeRoute: "unknown" })
+            probe.price()
         }, function () {
             check("...the fee rows were shown", obj("gasLimitRow") !== null && obj("gasLimitRow").visible, true)
-            fake.quoteJson = "{}"; fake.quoteRequestJson = ""
+            probe.unprice()
         }],
         ["Receive", function () { v().selectTab(2) }],
         ["Activity", function () { v().selectTab(3) }],
@@ -317,7 +315,8 @@ Window {
         ["sendOutcomeDialog", function (d) {
             fake.lastSendOutcomeJson = JSON.stringify({ status: "broadcast", hash: probe.h2, hashes: [probe.h2] })
         }, function (d) { v().dismissOutcome(); fake.lastSendOutcomeJson = "" }],
-        ["sendReviewDialog", function (d) { v().selectTab(1); d.open() }, function (d) { d.close() }],
+        ["sendReviewDialog", function (d) { v().selectTab(1); probe.price(); d.open() },
+                             function (d) { d.close(); probe.unprice() }],
         ["intentSendDialog", function (d) {
             fake.intentSendJson = JSON.stringify({ requestId: "req_1", requester: "uniswap_ui", chainId: 11155111,
                 from: probe.me, purpose: "Swap 10 USDC for WETH", tier: "normal",
@@ -329,8 +328,10 @@ Window {
     ]
     // The dialogs as wide as their content on a desktop, as they were before they were sheets.
     readonly property var contentWide: ["pendingDialog", "sendOutcomeDialog"]
-    // The kit's dialogs: their rows are not measured here (see the top of this file).
-    readonly property var kitDialogs: ["sendReviewDialog", "intentSendDialog", "resendReviewDialog"]
+    // Not measured: the review another app's send gets. Its Send names the network ("Send on
+    // Sepolia (testnet)"), and logos-evm-tx-kit's button row doesn't wrap, so it passes the
+    // sheet's edge at 290 px; that is the kit's to fix, at its pin in src/qml/kit/VERSION.
+    readonly property var kitDialogs: ["intentSendDialog"]
 
     // The menus and selects: [objectName, the tab it is on].
     readonly property var menus: [
