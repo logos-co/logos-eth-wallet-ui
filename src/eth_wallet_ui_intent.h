@@ -232,3 +232,210 @@ inline IntentAnswer answerFromOutcome(const QString &lastSendOutcomeJson, const 
         a.result.insert(QStringLiteral("reason"), reason);
     return a;
 }
+
+/// The code intents_module passes on for one of the wallet's own refusal or outcome words. A
+/// provider may report bad_request, cancelled, timeout and failed only, and anything else
+/// reaches the requester as failed. The wallet's word still goes in the answer's data (`code`
+/// for a refusal, `status` for an outcome), though intents_module today hands a requester the
+/// data of an ok answer only. A signer's rejection is the person saying no, as a declined
+/// review is.
+inline QString intentsModuleError(const QString &word)
+{
+    if (word == QLatin1String("bad_request") || word == QLatin1String("cancelled")
+        || word == QLatin1String("timeout"))
+        return word;
+    if (word == QLatin1String("rejected"))
+        return QStringLiteral("cancelled");
+    return QStringLiteral("failed");
+}
+
+/// The deliveries of `evm.transactions.send` intents_module hands this wallet, from the review
+/// on screen to the send it became, and who hears what. One review at a time: a newer delivery
+/// ends the one on screen, and its asker hears `cancelled`, but never while that one's send is
+/// being handed to the sender. Then the wallet is busy and the newer one is refused (the
+/// backend checks `submitting` with the rest of checkIntentSend's `sending`). Pure, so
+/// doctests/test_intent_send.cpp runs it.
+///
+/// A submission is named by the ticket submit() hands out, and only that ticket ends it: a
+/// second press of Send, or a reply arriving after the submission ended, changes nothing.
+struct IntentDeliveries {
+    /// The delivery whose review is on screen. Empty for none.
+    QString reviewing;
+    /// Its send, handed to the sender and not answered yet. The review stays up, busy.
+    QString submitting;
+    /// The ticket of the submission in force. 0 for none.
+    quint64 submitTicket = 0;
+    /// The person declined the review while its send was with the sender. The decline waits
+    /// for the sender's answer: refused, the review ends; taken, the send is withdrawn.
+    bool declined = false;
+    /// The delivery whose accepted send is pending on a signer, and that send's request id.
+    QString sending;
+    QString sendRequestId;
+    /// The last ticket handed out, so no two submissions share one.
+    quint64 lastTicket = 0;
+
+    /// A review opens for `dispatch`. Returns the delivery it displaced, to be answered
+    /// `cancelled`. Never called while `submitting`: that is busy.
+    QString open(const QString &dispatch)
+    {
+        const QString was = reviewing;
+        reviewing = dispatch;
+        return was == dispatch ? QString() : was;
+    }
+    /// The review for `dispatch` ended without a send: declined, refused or past its deadline.
+    /// Returns it, to answer; nothing when it isn't the one on screen, or its send is being
+    /// submitted.
+    QString close(const QString &dispatch)
+    {
+        // A copy: callers pass `reviewing` itself, which is cleared below.
+        const QString which = dispatch;
+        if (which.isEmpty() || which != reviewing || !submitting.isEmpty())
+            return QString();
+        reviewing.clear();
+        return which;
+    }
+    /// The person declined the review for `dispatch`. Returns it, to answer `cancelled` now.
+    /// While its send is with the sender, nothing is returned: the decline is kept, and the
+    /// sender's answer decides what it becomes (submitFailed, accepted).
+    QString decline(const QString &dispatch)
+    {
+        if (!dispatch.isEmpty() && dispatch == submitting) {
+            declined = true;
+            return QString();
+        }
+        return close(dispatch);
+    }
+    /// Send was pressed on the review for `dispatch`. Only the one on screen, once: returns the
+    /// submission's ticket, or 0 when this press takes nothing.
+    quint64 submit(const QString &dispatch)
+    {
+        if (dispatch.isEmpty() || dispatch != reviewing || !submitting.isEmpty())
+            return 0;
+        submitting = dispatch;
+        declined = false;
+        submitTicket = ++lastTicket;
+        return submitTicket;
+    }
+    /// Whether `ticket` is the submission still in force.
+    bool submits(quint64 ticket) const { return ticket != 0 && ticket == submitTicket; }
+    /// The sender refused submission `ticket`: the review stays up, and may be declined or sent
+    /// again. Declined meanwhile, it ends: returns the delivery, to answer `cancelled`. Any
+    /// other ticket changes nothing.
+    QString submitFailed(quint64 ticket)
+    {
+        if (!submits(ticket))
+            return QString();
+        const bool wasDeclined = declined;
+        endSubmission();
+        return wasDeclined ? close(reviewing) : QString();
+    }
+    /// The sender took submission `ticket` as `requestId`: it leaves the screen and waits on a
+    /// signer. Returns true when the person declined it meanwhile: the send is to be withdrawn,
+    /// and its settling answers the asker. Check submits() first: any other ticket changes
+    /// nothing.
+    bool accepted(quint64 ticket, const QString &requestId)
+    {
+        if (!submits(ticket))
+            return false;
+        const bool wasDeclined = declined;
+        sending = submitting;
+        sendRequestId = requestId;
+        if (reviewing == submitting)
+            reviewing.clear();
+        endSubmission();
+        return wasDeclined;
+    }
+    /// Submission `ticket` got no answer from the sender, so whether it took the send is not
+    /// known. It leaves the screen, and the delivery is returned, to answer `timeout`: not
+    /// known. A reply arriving later finds its ticket gone.
+    QString submitLost(quint64 ticket)
+    {
+        if (!submits(ticket))
+            return QString();
+        const QString was = submitting;
+        if (reviewing == was)
+            reviewing.clear();
+        endSubmission();
+        return was;
+    }
+    void endSubmission()
+    {
+        submitting.clear();
+        submitTicket = 0;
+        declined = false;
+    }
+    /// What the deliveries this wallet holds become when the app closes.
+    struct Unloaded {
+        /// The review on screen: answered `cancelled`, as a decline.
+        QString declined;
+        /// A send still being handed over: answered `timeout`, as not known.
+        QString unknown;
+        /// A send waiting on a signer, and its request id: withdrawn, since nothing polls it once
+        /// the app is gone, and answered from how that went.
+        QString sending;
+        QString sendRequestId;
+    };
+    Unloaded unload()
+    {
+        Unloaded u;
+        if (!submitting.isEmpty())
+            u.unknown = submitting;
+        else
+            u.declined = reviewing;
+        u.sending = sending;
+        u.sendRequestId = sendRequestId;
+        reviewing.clear();
+        sending.clear();
+        sendRequestId.clear();
+        endSubmission();
+        return u;
+    }
+    /// The send `requestId` settled. Returns the delivery waiting on it, if it was one.
+    QString settled(const QString &requestId)
+    {
+        if (sending.isEmpty() || requestId != sendRequestId)
+            return QString();
+        const QString was = sending;
+        sending.clear();
+        sendRequestId.clear();
+        return was;
+    }
+};
+
+/// Whether a call to the sender that came back with no reply may still have reached it, from
+/// the call's error code: a timeout or a connection lost mid-call may have, and so may
+/// `dispatch_failed`, which a sender that stopped partway also gives, so the send may have been
+/// taken and its outcome is not known. A call that certainly never ran is a refusal like any
+/// other: no sender to take it, not dispatched, our token refused, the wrong number of
+/// arguments, or no such method. A code this doesn't know reads as may-have, the safe side.
+inline bool callMayHaveReachedSender(const QString &errorCode)
+{
+    return errorCode != QLatin1String("object_unavailable") && errorCode != QLatin1String("call_failed")
+        && errorCode != QLatin1String("unauthorized") && errorCode != QLatin1String("invalid_args")
+        && errorCode != QLatin1String("unknown_method");
+}
+
+/// intents_module gives a provider that took a delivery this long to answer it, then answers
+/// its asker `timeout` itself (intent_broker.h, backstopMs). The wallet ends the delivery
+/// first, with this margin, and starts no send that could outlive it.
+constexpr int kDeliveryBackstopMs = 10 * 60 * 1000;
+constexpr int kDeliveryMarginMs = 15000;
+
+/// What reaching a delivery's deadline means for it.
+enum class DeliveryDeadline { Nothing, DropReview, CancelSend };
+inline DeliveryDeadline deliveryDeadline(const IntentDeliveries &d, const QString &dispatch)
+{
+    if (dispatch.isEmpty())
+        return DeliveryDeadline::Nothing;
+    if (dispatch == d.sending)
+        return DeliveryDeadline::CancelSend;
+    if (dispatch == d.reviewing && d.submitting.isEmpty())
+        return DeliveryDeadline::DropReview;
+    return DeliveryDeadline::Nothing;
+}
+/// Whether a send may still start for a delivery taken `elapsedMs` ago, given what the sender
+/// call may take: it has to have answered before the wallet's deadline for the delivery.
+inline bool deliveryCanStillSend(qint64 elapsedMs, int sendBudgetMs)
+{
+    return elapsedMs + sendBudgetMs < kDeliveryBackstopMs - kDeliveryMarginMs;
+}

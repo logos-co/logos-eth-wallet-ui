@@ -783,14 +783,13 @@ print("   and every back arrow is the same size, so leaving one screen looks lik
 print("   any other")
 backs = [b for b in icon_buttons if "iconArrowLeft" in b]
 check("every back arrow is one size",
-      sorted({re.search(r"iconSize: (\d+)", b).group(1) for b in backs}), ["20"])
+      sorted({re.search(r"iconSize: ([\w.]+)", b).group(1) for b in backs}), ["Theme.size.iconMedium"])
 # Token detail and transaction detail. Networks is a modal, the address book a tab.
 check("...on every screen there is to leave", len(backs), 2)
 
-check("the five spinner-bearing claims",
+check("the four spinner-bearing claims",
       sorted(set(re.findall(r"beginClaim\((m_\w+)", code))),
-      ["m_detailsInFlight", "m_feesInFlight", "m_intentPriceInFlight",
-       "m_resendInFlight", "m_txStatusInFlight"])
+      ["m_detailsInFlight", "m_feesInFlight", "m_resendInFlight", "m_txStatusInFlight"])
 print("   the resend holds one claim across its three legs: the receipt, the fees, the send")
 check("resendBlockedNonce: one claim for three legs, the receipt re-read first",
       in_order(fn_body("resendBlockedNonce"), "beginClaim(m_resendInFlight", ", 3, kSendCallBudgetMs)",
@@ -799,8 +798,90 @@ check("...then the fees, priced past the floor, then a quote for the human to re
       in_order(fn_body("priceResend"), "suggest_feesAsyncResult", "replacementFees(",
                "quoteResend(") and "prepare_sendAsyncResult" in fn_body("quoteResend")
       and "sendAsyncResult(" not in fn_body("quoteResend").replace("prepare_sendAsyncResult(", ""), True)
-print("   the pricing of another app's request is one of them: its spinner is the dialog's fee")
-print("   line, and its send button waits on it")
+print("   the pricing of another app's request is one at a time, keyed by the request it prices,")
+print("   and the review on screen is priced again when that one lands: its spinner is the dialog's")
+print("   fee line, and its send button waits on it")
+check("...one at a time, on a claim that expires, armed with its lapse before the call",
+      in_order(fn_body("priceIntentReview"), "m_intentPriceInFlight.take(", "m_intentPricingFor = forRequest",
+               "finishIntentPricing(slot, QString())", "prepareAsyncResult"), True)
+check("...a pricing that lands, or lapses, for another request prices the one on screen",
+      in_order(fn_body("finishIntentPricing"), "isCurrent(slot)", "m_intentPricingFor.isEmpty()",
+               "!= forRequest", "priceIntentReview();"), True)
+
+print("   another app's Send: one submission at a time, named by its ticket, so a second press or")
+print("   a late reply changes nothing it doesn't own (the view's busy flag lags the backend's)")
+accept = fn_body("acceptIntentSend")
+check("acceptIntentSend: the ticket is taken before the claim, and only it is undone",
+      in_order(accept, "const quint64 ticket = m_deliveries.submit(dispatch)", "if (!ticket)",
+               "m_intentSendInFlight.take(", "m_deliveries.submitFailed(ticket)"), True)
+check("...nothing is undone for a press that took no ticket",
+      "m_deliveries.submitting == dispatch" in accept, False)
+check("...its lapse is armed before the call: a reply that never comes ends it as not known",
+      in_order(accept, "intentSendUnanswered(ticket)", "sendAsyncResult("), True)
+check("...the reply checks its ticket before it touches the review or the deliveries",
+      in_order(accept, "sendAsyncResult(", "if (!m_deliveries.submits(ticket))", "withdrawLateSend(reply)",
+               "setIntentSendSubmitting(false)"), True)
+check("...and no reply after a call that may have reached the sender is not a refusal: Send again could send twice",
+      in_order(accept, "if (!res.ok() && callMayHaveReachedSender(callError))", "intentSendUnanswered(ticket)",
+               "the sender could not be reached", "replyError(reply)"), True)
+check("intentSendUnanswered answers `timeout`, which means not known",
+      in_order(fn_body("intentSendUnanswered"), "m_deliveries.submitLost(ticket)",
+               'respondIntent(dispatch, false', 'QStringLiteral("timeout")'), True)
+check("a decline goes through the deliveries, which keep it while the send is with the sender",
+      "m_deliveries.decline(requestId)" in fn_body("declineIntentSend"), True)
+check("...and a send taken after a decline is withdrawn before any signer is asked",
+      in_order(accept, "m_deliveries.accepted(ticket, sent.requestId)", "if (declined)",
+               "withdrawPendingSend(true)", "setApprovalHandle(sent.handle)"), True)
+check("...returning before the signer is asked, not falling through to it",
+      re.search(r"if \(declined\) \{\s*QTimer::singleShot\(0, this, \[this\] \{ withdrawPendingSend\(true\); \}\);"
+                r"\s*return;\s*\}", accept) is not None, True)
+check("...and Send starts only while the whole submission, to its lapse, fits before the deadline",
+      "deliveryCanStillSend(at->elapsed(), kOneSendCallBudgetMs + 1)" in accept, True)
+print("   one send at a time across the wallet's own Send and another app's")
+check("submitSend refuses while any send is being handed over or waits on a signer",
+      in_order(fn_body("submitSend"), "m_sendSubmitting || !pendingRequestId().isEmpty()",
+               "!m_deliveries.submitting.isEmpty()", "return;", ".send(requestJson"), True)
+check("...and marks its own sync send, which dispatches events inline",
+      in_order(fn_body("submitSend"), "m_sendSubmitting = true", ".send(requestJson", "m_sendSubmitting = false"),
+      True)
+check("an app's Send is refused while the wallet's own is being handed over",
+      "!pendingRequestId().isEmpty() || m_sendSubmitting" in accept
+      and "m_sendSubmitting" in fn_body("openIntentReview"), True)
+print("   the sync calls on a pending send stand down if it settled inside them")
+check("withdrawPendingSend checks the send it asked about after the call",
+      in_order(fn_body("withdrawPendingSend"), "const QString id = pendingRequestId()", "cancel_send(id)",
+               "if (pendingRequestId() != id)"), True)
+check("pollSend checks the send it asked about after the call",
+      in_order(fn_body("pollSend"), "const QString settledId = pendingRequestId()", "send_status(settledId)",
+               "pendingRequestId() != settledId"), True)
+print("   an answer to intents_module whose call got no reply is sent again, a few times; a reply")
+print("   either way is final")
+print("   the app closing ends what it holds with intents_module, and says so")
+unload = fn_body("aboutToUnload")
+check("aboutToUnload answers the deliveries it holds, from the deliveries' own rule",
+      in_order(unload, "m_deliveries.unload()", 'answerOnUnload(held.declined, false, QJsonObject{}, QStringLiteral("cancelled")',
+               'answerOnUnload(held.unknown, false, QJsonObject{}, QStringLiteral("timeout")'), True)
+check("...withdraws a send waiting on a signer, and answers from how that went",
+      in_order(unload, "cancel_sendAsyncResult(requestId", "answerFromOutcome(", "answerOnUnload(dispatch"), True)
+check("...withdraws each ask it made",
+      "for (IntentAsk *ask : {&m_handoffAsk, &m_unlockAsk, &m_approvalAsk})" in unload
+      and "withdrawOnUnload(ask->drop(), done)" in unload, True)
+check("...and tells the host it is done only when all of them are",
+      in_order(unload, "if (--*waiting == 0)", "unloadFinished()", "LogosShutdown::Asynchronous"), True)
+print("   reading an ask's answer again when the call got no reply")
+check("fetchIntentResult retries a call with no reply before ending the ask",
+      in_order(fn_body("fetchIntentResult"), "resultAsyncResult(", "if (!reply.ok() && attempt < kAnswerAttempts)",
+               "fetchIntentResult(ask, handle, publish, attempt + 1)", "return;", "ask.resulted("), True)
+print("   no synchronous call from inside an ask's reply")
+check("publishApprovalAsk withdraws the send off the reply's stack, for the send still pending",
+      in_order(fn_body("publishApprovalAsk"), "QTimer::singleShot(0, this", "if (handle == pendingApprovalHandle())",
+               "cancelSend()"), True)
+check("respondIntent hands its answer to sendIntentAnswer",
+      "sendIntentAnswer(dispatch, ok, toJsonCompact(data)" in fn_body("respondIntent"), True)
+check("...which reads the reply, and tries again only when there was none",
+      in_order(fn_body("sendIntentAnswer"), "respondAsyncResult(", "if (res.ok() && !res.value.isEmpty())",
+               "return;", "attempt >= kAnswerAttempts", "sendIntentAnswer(dispatch, ok, dataJson, error, attempt + 1)"),
+      True)
 check("...and the send button waits on the pricing",
       "!root.intentSendPricing" in qml_binding("intentSendDialog", "confirmEnabled"), True)
 check("...and the button it drives says it is running",
@@ -1106,16 +1187,23 @@ print("catch a name that drifted. The broker matches byte-exactly: no case foldi
 print("normalisation, because a name is a contract between separately shipped apps.")
 META = json.loads((Path(__file__).resolve().parent.parent / "metadata.json").read_text())
 declared = sorted(e["intent"] for e in META.get("uses", []) if isinstance(e, dict))
-# Both call shapes: the signing hop calls the bridge directly, the three navigation hops go
-# through `askFor`, which is this view's own wrapper around it. Naming the wrapper couples
-# this to it deliberately — renaming it fails here loudly rather than quietly measuring less.
-requested = sorted(set(re.findall(r'(?:logos\.request|askFor)\(\s*"([^"]+)"',
-                                  VIEW.read_text())))
+# The backend asks every one of them through intents_module; the view only hands it what to
+# ask. Read off the backend, where the names are, the one it provides left out.
+requested = sorted(set(re.findall(r'QStringLiteral\("((?:evm|wallets)\.[a-z_.]+)"\)', code))
+                   - {"evm.transactions.send"})
 check("every intent asked for is declared", [i for i in requested if i not in declared], [])
 check("...and every intent declared is asked for", [i for i in declared if i not in requested], [])
 check("the six hops are the whole list", declared,
       ["evm.accounts.manage", "evm.rpc.configure", "evm.signing.approve",
        "evm.token_lists.configure", "evm.verified_routing.operate", "wallets.unlock"])
+
+print()
+print("no view file asks or answers on Basecamp's QML intent path: every ask and every answer")
+print("goes through the backend and intents_module")
+VIEW_FILES = sorted(p for p in (SRC / "qml").rglob("*") if p.suffix in (".qml", ".js"))
+check("no logos.request, logos.respond or onIntentRequested in any view file",
+      [f"{p.relative_to(SRC)}: {needle}" for p in VIEW_FILES
+       for needle in ("logos.request(", "logos.respond(", "onIntentRequested") if needle in p.read_text()], [])
 
 print()
 print("`uses` entries are OBJECTS. A bare string array parses, declares nothing, and every")

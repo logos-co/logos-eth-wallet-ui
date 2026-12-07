@@ -1,15 +1,20 @@
 #pragma once
 
+#include <functional>
+
+#include <QElapsedTimer>
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 
 #include "eth_wallet_ui_apply.h"
+#include "eth_wallet_ui_asks.h"
 #include "eth_wallet_ui_guard.h"
 #include "eth_wallet_ui_intent.h"
 #include "eth_wallet_ui_scope.h"
 #include "rep_eth_wallet_ui_source.h"
-#include "logos_ui_plugin_context.h"
+#include "logos_module_context.h"
 
 // The Ethereum wallet UI backend.
 //
@@ -22,7 +27,7 @@
 // deciding whether a reply is rendered is executed by doctests/test_apply.cpp rather than
 // described by a grep over this file.
 class EthWalletUiBackend : public EthWalletUiSimpleSource,
-                           public LogosUiPluginContext
+                           public LogosModuleContext
 {
 public:
     EthWalletUiBackend();
@@ -45,9 +50,13 @@ public:
     void refreshVerifiedProxy() override;
     void refreshPending() override;
     void chooseTokenSort(QString order) override;
-    void reviewIntentSend(QString requestJson) override;
-    void acceptIntentSend() override;
-    void declineIntentSend() override;
+    void acceptIntentSend(QString requestId) override;
+    void declineIntentSend(QString requestId) override;
+    void askManageAccounts() override;
+    void askConfigureRpc() override;
+    void askOperateVerifiedRouting() override;
+    void askConfigureTokenLists() override;
+    void askUnlockWallets(QString paramsJson) override;
 
     /// The two halves of the selection, overridden onto publishSelection() below. Overriding
     /// rather than shadowing is what makes the withdrawal unavoidable: a handler that
@@ -55,8 +64,16 @@ public:
     void setSelectedAccount(QString address) override;
     void setActiveNetworkJson(QString networkJson) override;
 
+    /// intents_module's delivery, through the generated glue, which takes it from
+    /// intents_module only. `evm.transactions.send` is put up for review, and answered once the
+    /// human declines it, its send settles or its deadline passes.
+    QString deliver(const QString &dispatch, const QString &intent, const QString &paramsJson,
+                    const QString &requester);
+
 protected:
     void onContextReady() override;
+    /// The app is closing: what it holds with intents_module ends, and the other side hears so.
+    LogosShutdown aboutToUnload() override;
 
 private:
     /// The ONE place the selection moves. Withdraws every value the new selection does not
@@ -128,6 +145,61 @@ private:
     /// Surface a backend refusal verbatim on the wallet's own error line.
     bool failed(const QString &reply, const QString &context);
 
+    /// Check a delivered request and, when it passes, put it up for review and price it.
+    void openIntentReview(const QString &requestJson, const QString &dispatch);
+    /// Price the review on screen, unless it is priced or a pricing is under way (that one
+    /// prices the current review again as it lands, if the review moved on).
+    void priceIntentReview();
+    /// The pricing `slot` ended: answered with `reply`, or lapsed with none (empty). Once per
+    /// pricing: the reply and the lapse race, and the loser changes nothing.
+    void finishIntentPricing(quint64 slot, const QString &reply);
+    /// The submission `ticket` got no answer from the sender: whether the send was taken is not
+    /// known, so the review ends and its asker hears `timeout`.
+    void intentSendUnanswered(quint64 ticket);
+    /// A send the sender took after its submission had already ended: nobody hears how it ends,
+    /// so it is withdrawn.
+    void withdrawLateSend(const QString &reply);
+    /// Withdraw the pending send. Refused once its broadcast is claimed, and then the poll says
+    /// how it ends; `reportRefusal` puts that refusal on the wallet's error line.
+    void withdrawPendingSend(bool reportRefusal);
+    /// The review on screen leaves it: answered `error` with `data`, unless that is empty.
+    void endIntentReview(const QString &dispatch, const QString &error, const QJsonObject &data);
+    /// Take `dispatch`'s review off the screen, if it is the one shown. Answers nobody.
+    void clearIntentReview(const QString &dispatch);
+    /// The deadline for `dispatch`: intents_module's backstop less a margin.
+    void deliveryDeadlinePassed(const QString &dispatch);
+
+    using Publish = std::function<void(const QJsonObject &state)>;
+    /// Ask intents_module for `intent` as `ask`'s newest request, publishing each step; a
+    /// request it replaces is withdrawn. The answer comes as `settled` fires (onContextReady).
+    void askThrough(IntentAsk &ask, const QString &intent, const QJsonObject &params,
+                    const QJsonObject &opened, const Publish &publish);
+    /// Read the answer to `ask`'s request `handle`. A call that got no reply is tried again, a
+    /// few times, before the ask ends as failed: the request may well have been answered.
+    void fetchIntentResult(IntentAsk &ask, const QString &handle, const Publish &publish, int attempt = 1);
+    void withdraw(const IntentAsk::Open &open);
+    /// One try each, briefly, as the app closes; `done` runs when intents_module has replied or
+    /// the call timed out. False when nothing was started (nothing held, or no context).
+    bool answerOnUnload(const QString &dispatch, bool ok, const QJsonObject &data, const QString &error,
+                        const std::function<void()> &done);
+    bool withdrawOnUnload(const IntentAsk::Open &open, const std::function<void()> &done);
+    void askHandoff(const QString &intent);
+    /// The send waiting on a human, and the signer asked to look at it: every change of the
+    /// approval handle goes through here.
+    void setApprovalHandle(const QString &handle);
+    void publishApprovalAsk(const QJsonObject &state);
+    /// Answer a delivery of intents_module's, once, in the codes it passes on (intentsModuleError).
+    /// Empty `dispatch`: none waiting.
+    void respondIntent(const QString &dispatch, bool ok, const QJsonObject &data, const QString &error);
+    /// One try at handing intents_module an answer. A reply either way is final; a call that
+    /// got no reply is tried again, a few times.
+    void sendIntentAnswer(const QString &dispatch, bool ok, const QString &dataJson, const QString &error,
+                          int attempt);
+    /// The pending send settled: the delivery waiting on it hears how.
+    void answerSettledDelivery(const QString &requestId);
+    /// intents_module started over: its requests and deliveries went with it.
+    void intentsRestarted();
+
     /// Re-enter on a clean event-loop stack. Required from event callbacks: calling out
     /// synchronously from an IPC callback blocks the thread that would deliver the reply.
     void refreshSoon();
@@ -173,10 +245,24 @@ private:
     /// arriving mid-call must still be priced, but every keystroke must not be a round-trip.
     AsyncLane m_quoteLane;
     InFlight m_feesInFlight;
-    /// One pricing of another app's request at a time, and one acceptance: both are bare
-    /// claims, because the dialog's buttons are disabled while either is held.
-    InFlight m_intentPriceInFlight;
+    /// One acceptance of another app's request at a time. Which submission a reply belongs to
+    /// is m_deliveries' ticket, never the dialog's buttons: the view's copy of `busy` lags.
     InFlight m_intentSendInFlight;
+    /// Which intents_module delivery the review on screen and the pending send answer.
+    IntentDeliveries m_deliveries;
+    /// When each open delivery was taken, for its deadline.
+    QHash<QString, QElapsedTimer> m_deliveredAt;
+    /// One pricing of a review at a time, as a claim that expires: a reply that never comes
+    /// must not leave this review, or the next, unpriced.
+    InFlight m_intentPriceInFlight;
+    /// The request id the pricing under way is for. Empty once it has ended.
+    QString m_intentPricingFor;
+    /// The wallet's own send is being handed to the backend. `send` is SYNC and dispatches
+    /// queued events inline, so an intent's send could start inside it.
+    bool m_sendSubmitting = false;
+    IntentAsk m_handoffAsk;
+    IntentAsk m_unlockAsk;
+    IntentAsk m_approvalAsk;
     /// Whether anything queued behind the live quote was a user edit. Carried separately, or a
     /// keystroke arriving behind a timer tick replays as a tick and its refusal is swallowed.
     bool m_quoteAgainInteractive = false;
