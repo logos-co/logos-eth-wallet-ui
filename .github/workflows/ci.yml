@@ -133,9 +133,13 @@ jobs:
             d=$(dirname $(dirname $(readlink -f $(command -v qml))))
             QML_BIN="$d/bin/qml" QT_QML_DIR="$d/lib/qt-6/qml" \
               ./doctests/run_tables.sh' 2>&1 | tee /tmp/tables.log
-          if grep -q "SKIP" /tmp/tables.log; then
-            echo "::error::the view probes skipped instead of running"; exit 1
-          fi
+          # 0 found a skip, 1 found none; anything else is grep failing, never a pass.
+          rc=0; grep -q "SKIP" /tmp/tables.log || rc=$?
+          case $rc in
+            0) echo "::error::the view probes skipped instead of running"; exit 1 ;;
+            1) ;;
+            *) echo "::error::could not read the probes' log (grep exit $rc)"; exit 1 ;;
+          esac
           for p in probe_token_identity probe_tokens_sort probe_tx_detail probe_intents probe_recipients probe_balances_states probe_receive probe_blocked_nonce probe_send_review probe_narrow_width; do
             grep -q -- "--- $p.qml" /tmp/tables.log \
               || { echo "::error::probe never ran: $p"; exit 1; }
