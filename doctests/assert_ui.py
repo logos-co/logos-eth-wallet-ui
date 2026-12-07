@@ -819,7 +819,7 @@ check("...nothing is undone for a press that took no ticket",
 check("...its lapse is armed before the call: a reply that never comes ends it as not known",
       in_order(accept, "intentSendUnanswered(ticket)", "sendAsyncResult("), True)
 check("...the reply checks its ticket before it touches the review or the deliveries",
-      in_order(accept, "sendAsyncResult(", "if (!m_deliveries.submits(ticket))", "withdrawLateSend(reply)",
+      in_order(accept, "sendAsyncResult(", "if (!m_deliveries.submits(ticket))", "withdrawLateSend(id)",
                "setIntentSendSubmitting(false)"), True)
 check("...and no reply after a call that may have reached the sender is not a refusal: Send again could send twice",
       in_order(accept, "if (!res.ok() && callMayHaveReachedSender(callError))", "intentSendUnanswered(ticket)",
@@ -868,12 +868,34 @@ check("...withdraws a send waiting on a signer, and answers from how that went",
 check("...withdraws each ask it made",
       "for (IntentAsk *ask : {&m_handoffAsk, &m_unlockAsk, &m_approvalAsk})" in unload
       and "withdrawOnUnload(ask->drop())" in unload, True)
+check("...and one whose handle comes after it: a request is held until its reply, and withdrawn as the app closes",
+      in_order(fn_body("askThrough"), "holdCleanup();", "requestAsyncResult(", "qScopeGuard([this] { releaseCleanup(); })",
+               "withdraw(stale)")
+      and in_order(fn_body("withdraw"), "if (m_unloading)", "withdrawOnUnload(open)", "return;"), True)
+check("...and the wallet's own send waiting on a signer, once: not the one it withdraws for an app",
+      in_order(unload, "cancel_sendAsyncResult(requestId", "const QString own = pendingRequestId();",
+               "own != held.sendRequestId", "withdrawLateSend(own)"), True)
 check("...sends an answer waiting to be retried at once",
       in_order(unload, "std::exchange(m_answerRetries, {})", "sendIntentAnswer(it.key()"), True)
-check("...and tells the host it is done only when all of them are",
+check("...and tells the host it is done only when all of them are, or at its deadline",
       in_order(unload, "m_unloading = true", "++m_unloadCalls", "unloadCallDone()", "LogosShutdown::Asynchronous")
-      and in_order(fn_body("finishUnloadIfDone"), "m_unloadCalls > 0 || !m_unanswered.isEmpty()", "unloadFinished()"),
+      and in_order(fn_body("finishUnloadIfDone"), "m_unloadCalls > 0 || m_cleanupHeld > 0 || !m_unanswered.isEmpty()",
+                   "unloadFinished()"),
       True)
+check("...a deadline inside the host's 10 s, on a precise timer, and the calls made as the app closes share what is left",
+      in_order(unload, "m_unloadClock.start()", "QTimer::singleShot(kUnloadBudgetMs, Qt::PreciseTimer, this",
+               "unloadDeadlinePassed()")
+      and re.search(r"constexpr int kUnloadBudgetMs = [0-8]\d{3};", code) is not None
+      and in_order(fn_body("unloadDeadlinePassed"), "if (m_unloaded)", "m_unloaded = true", "unloadFinished()")
+      and "kUnloadCallMs" not in fn_body("withdrawOnUnload") + fn_body("sendIntentAnswer"), True)
+check("...a send to the sender is held from before the call until its reply, and a withdrawal it queues, is dealt with",
+      in_order(accept, "holdCleanup();", "sendAsyncResult(", "qScopeGuard([this] { releaseCleanup(); })",
+               "withdrawSoon(")
+      and in_order(code[code.find("EthWalletUiBackend::withdrawSoon("):code.find("EthWalletUiBackend::holdCleanup(")],
+                   "holdCleanup();", "QTimer::singleShot(0, this", "withdrawal();", "releaseCleanup();"), True)
+check("...ends a receipt sweep, and a history read landing later starts none",
+      in_order(unload, "m_unloading = true", "t->stop();", "setSweep(false);")
+      and in_order(fn_body("setSweep"), "due = due && !closing();", "if (!due)"), True)
 print("   every delivery taken is held until its answer's call returned, one taken while closing too")
 deliver = fn_body("deliver")
 check("deliver refuses once the unload is done, and holds every delivery it takes before then",

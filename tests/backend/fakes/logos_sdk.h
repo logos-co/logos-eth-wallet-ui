@@ -148,7 +148,8 @@ public:
 // intents_module, as bound by bind_intents(). Every respond is recorded; `replies` says, in turn,
 // what each gets back: taken, refused (it no longer waits for the delivery), or a call that
 // failed (no reply in time). Once they run out, it is taken. While `holdResponds`, the replies
-// wait in `heldResponds` for releaseResponds().
+// wait in `heldResponds` for releaseResponds(). A request is answered `requestReply`, held in
+// `heldRequests` while `holdRequests`.
 class FakeIntents {
 public:
     QObject ctx;
@@ -164,12 +165,20 @@ public:
     bool holdResponds = false;
     QList<std::function<void()>> heldResponds;
     QStringList requests, cancels;
+    QString requestReply = QStringLiteral("{\"ok\":false,\"error\":\"unavailable\"}");
+    bool holdRequests = false;
+    QList<std::function<void()>> heldRequests;
     std::function<void(QString)> settled;
     std::function<void(logos::SubStatus, std::uint64_t)> subscription;
 
     Reply next() { return replies.isEmpty() ? Take : replies.takeFirst(); }
     void releaseFirstRespond() {
         if (!heldResponds.isEmpty()) heldResponds.takeFirst()();
+    }
+    void releaseRequests() {
+        const auto h = heldRequests;
+        heldRequests.clear();
+        for (const auto &f : h) f();
     }
     void releaseResponds() {
         const auto h = heldResponds;
@@ -185,7 +194,9 @@ public:
     void onSubscriptionStatus(std::function<void(logos::SubStatus, std::uint64_t)> cb) { f->subscription = std::move(cb); }
     void requestAsyncResult(const QString &intent, const QString &, Cb cb, Timeout) {
         f->requests << intent;
-        later([cb] { cb({QStringLiteral("{\"ok\":false,\"error\":\"unavailable\"}"), {}}); });
+        auto deliver = [cb, reply = f->requestReply] { cb({reply, {}}); };
+        if (f->holdRequests) f->heldRequests.push_back(deliver);
+        else later(deliver);
     }
     void resultAsyncResult(const QString &, const QString &, Cb cb, Timeout) {
         later([cb] { cb({QStringLiteral("{\"ok\":false,\"error\":\"unknown_handle\"}"), {}}); });

@@ -259,6 +259,219 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
     }
 
+    // An answer whose reply never comes, and a delivery near the end: the unload ends at its
+    // deadline, inside the host's 10 s, and the late answer's call gets only the time left. It
+    // used to wait on, past the host, and give the late answer a full 2 s.
+    void theUnloadEndsAtItsDeadline() {
+        start();
+        intents().holdResponds = true;
+        refusedDelivery("d30");
+        QElapsedTimer clock;
+        clock.start();
+        QCOMPARE(unload(), async());
+        QTest::qWait(7200);
+        QVERIFY(!finished);
+        QCOMPARE(b->deliver("d31", kIntent, kSend, "probe_backend"), QStringLiteral("{\"ok\":true}"));
+        QTRY_COMPARE_WITH_TIMEOUT(answersTo("d31"), QStringList{"cancelled"}, 500);
+        QVERIFY(intents().responds.last().timeoutMs <= 800);
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 1500);
+        QVERIFY(clock.elapsed() < 9000);
+        QCOMPARE(finishes, 1);
+    }
+
+    // The other order: intents_module takes the asker's `timeout` before the sender replies. The
+    // unload still waits for the sender, then for the withdrawal. It used to finish as the
+    // answer was taken, before the sender replied, and the send it took was left to nobody.
+    void anUnloadWaitsForTheSenderAfterTheAnswerIsTaken() {
+        start();
+        reviewed("d24");
+        m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
+        QTRY_VERIFY_WITH_TIMEOUT(parse(b->intentSendJson()).contains("fee"), 5000);
+        m->tx_sender_module.hold << QStringLiteral("send");
+        m->tx_sender_module.answer("send", "{\"ok\":true,\"requestId\":\"r10\",\"handle\":\"h10\"}");
+        b->acceptIntentSend("d24");
+        wallet().hold << QStringLiteral("cancel_send_async");
+        QCOMPARE(unload(), async());
+        QTRY_COMPARE_WITH_TIMEOUT(answersTo("d24"), QStringList{"timeout"}, 5000);
+        QTest::qWait(200);  // the answer's reply is in
+        QVERIFY(!finished);
+        m->tx_sender_module.release();
+        QTRY_COMPARE_WITH_TIMEOUT(wallet().count("cancel_send_async"), 1, 5000);
+        QCOMPARE(wallet().calls.last().args.value(0).toString(), QStringLiteral("r10"));
+        QVERIFY(!finished);
+        wallet().release();
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+        QCOMPARE(finishes, 1);
+    }
+
+    // A sender that replies only after the unload's time: the unload ends at its deadline, and
+    // the send the sender takes then is not withdrawn: the host may be tearing the backend down.
+    void anUnloadStopsWaitingForTheSenderAtItsDeadline() {
+        start();
+        reviewed("d25");
+        m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
+        QTRY_VERIFY_WITH_TIMEOUT(parse(b->intentSendJson()).contains("fee"), 5000);
+        m->tx_sender_module.hold << QStringLiteral("send");
+        m->tx_sender_module.answer("send", "{\"ok\":true,\"requestId\":\"r12\",\"handle\":\"h12\"}");
+        b->acceptIntentSend("d25");
+        QElapsedTimer clock;
+        clock.start();
+        QCOMPARE(unload(), async());
+        QTRY_COMPARE_WITH_TIMEOUT(answersTo("d25"), QStringList{"timeout"}, 5000);
+        QTest::qWait(1000);
+        QVERIFY(!finished);
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 9000);
+        QVERIFY(clock.elapsed() < 9000);
+        m->tx_sender_module.release();
+        QTest::qWait(200);
+        QCOMPARE(wallet().count("cancel_send_async"), 0);
+        QCOMPARE(wallet().count("cancel_send"), 0);
+        QCOMPARE(finishes, 1);
+    }
+
+    // A withdrawal queued just before the unload: intents_module started over while a send was
+    // with the sender, and the sender took it. The unload waits for the queued turn, which
+    // withdraws it asynchronously. It used to return Synchronous, and the turn, closing, did
+    // nothing.
+    void aWithdrawalQueuedBeforeTheUnloadIsWaitedFor() {
+        start();
+        reviewed("d26");
+        m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
+        QTRY_VERIFY_WITH_TIMEOUT(parse(b->intentSendJson()).contains("fee"), 5000);
+        m->tx_sender_module.hold << QStringLiteral("send");
+        m->tx_sender_module.answer("send", "{\"ok\":true,\"requestId\":\"r11\",\"handle\":\"h11\"}");
+        b->acceptIntentSend("d26");
+        intents().subscription(logos::SubStatus::Armed, 2);
+        QTest::qWait(100);
+        m->tx_sender_module.release();  // the reply queues its withdrawal
+        QCOMPARE(unload(), async());
+        QTRY_COMPARE_WITH_TIMEOUT(wallet().count("cancel_send_async"), 1, 5000);
+        QCOMPARE(wallet().count("cancel_send"), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+    }
+
+    // An ask whose handle comes back during the unload: the unload waits for the reply and
+    // withdraws the request it names. It used to return Synchronous with the request still out,
+    // and the late handle was never withdrawn.
+    void anAskWhoseHandleComesDuringTheUnloadIsWithdrawn() {
+        start();
+        intents().holdRequests = true;
+        intents().requestReply = QStringLiteral("{\"ok\":true,\"handle\":\"hx\",\"receipt\":\"rx\"}");
+        b->askManageAccounts();
+        QCOMPARE(intents().heldRequests.size(), 1);
+        QCOMPARE(unload(), async());
+        QTest::qWait(200);
+        QVERIFY(!finished);
+        intents().releaseRequests();
+        QTRY_COMPARE_WITH_TIMEOUT(intents().cancels, QStringList{"hx"}, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+    }
+
+    // The same, with the unload already waiting on something else: withdraw() refused the late
+    // handle as the app closed, so it was left open even though the unload was still running.
+    void aLateHandleIsWithdrawnWhileTheUnloadWaitsOnAnAnswer() {
+        start();
+        intents().holdResponds = true;
+        refusedDelivery("d27");
+        intents().holdRequests = true;
+        intents().requestReply = QStringLiteral("{\"ok\":true,\"handle\":\"hy\",\"receipt\":\"ry\"}");
+        b->askConfigureRpc();
+        QCOMPARE(unload(), async());
+        intents().releaseRequests();
+        QTRY_COMPARE_WITH_TIMEOUT(intents().cancels, QStringList{"hy"}, 5000);
+        QVERIFY(!finished);
+        intents().releaseResponds();
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+    }
+
+    // A handle that comes back only after the unload's deadline: the unload has finished, and
+    // nothing more starts, since the host may be tearing the backend down.
+    void aHandleAfterTheDeadlineIsNotWithdrawn() {
+        start();
+        intents().holdRequests = true;
+        intents().requestReply = QStringLiteral("{\"ok\":true,\"handle\":\"hw\",\"receipt\":\"rw\"}");
+        b->askConfigureTokenLists();
+        QCOMPARE(unload(), async());
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 9000);
+        intents().releaseRequests();
+        QTest::qWait(200);
+        QCOMPARE(intents().cancels, QStringList());
+        QCOMPARE(finishes, 1);
+    }
+
+    // The other order: the handle is in before the unload, which withdraws it as an open ask.
+    void anAskWhoseHandleCameBeforeTheUnloadIsWithdrawn() {
+        start();
+        intents().requestReply = QStringLiteral("{\"ok\":true,\"handle\":\"hz\",\"receipt\":\"rz\"}");
+        b->askManageAccounts();
+        QTRY_COMPARE_WITH_TIMEOUT(parse(b->handoffJson()).value("state").toString(), QStringLiteral("waiting"), 5000);
+        QCOMPARE(unload(), async());
+        QTRY_COMPARE_WITH_TIMEOUT(intents().cancels, QStringList{"hz"}, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+    }
+
+    // A history read out when the unload began lands with a transaction pending: it starts no
+    // receipt sweep. It used to restart the sweep's timer the unload had stopped.
+    void aHistoryReplyDuringTheUnloadStartsNoSweep() {
+        wallet().hold << QStringLiteral("get_history");
+        wallet().answer("get_history",
+            QStringLiteral("{\"ok\":true,\"address\":\"%1\",\"stillDue\":true,"
+                           "\"transactions\":[{\"hash\":\"0x01\",\"status\":\"pending\"}]}").arg(kAccount));
+        start();
+        QTRY_COMPARE_WITH_TIMEOUT(wallet().count("get_history"), 1, 5000);
+        unload();
+        wallet().release();
+        QTest::qWait(200);
+        QVERIFY(!b->sweepingReceipts());
+        QTest::qWait(5300);  // a sweep's tick
+        QCOMPARE(wallet().count("refresh_pending"), 0);
+    }
+
+    // A sweep running when the unload begins ends with it: sweepingReceipts goes down too.
+    void anUnloadEndsASweep() {
+        wallet().answer("get_history",
+            QStringLiteral("{\"ok\":true,\"address\":\"%1\",\"stillDue\":true,"
+                           "\"transactions\":[{\"hash\":\"0x01\",\"status\":\"pending\"}]}").arg(kAccount));
+        start();
+        QTRY_VERIFY_WITH_TIMEOUT(b->sweepingReceipts(), 5000);
+        unload();
+        QVERIFY(!b->sweepingReceipts());
+    }
+
+    // The wallet's own send, waiting on a signer as the app closes: withdrawn, and the unload
+    // waits for it. It used to be left pending: nothing polls it once the app is gone, and only a
+    // poll broadcasts it, so even approved it never went out, and it held its nonce.
+    void theWalletsOwnSendIsWithdrawnAsTheAppCloses() {
+        start();
+        wallet().answer("send", "{\"ok\":true,\"requestId\":\"r20\",\"handle\":\"h20\"}");
+        b->submitSend("{\"to\":\"0x2222222222222222222222222222222222222222\",\"value\":\"1\"}");
+        QCOMPARE(b->pendingRequestId(), QStringLiteral("r20"));
+        wallet().hold << QStringLiteral("cancel_send_async");
+        QCOMPARE(unload(), async());
+        QCOMPARE(wallet().count("cancel_send_async"), 1);
+        QCOMPARE(wallet().calls.last().args.value(0).toString(), QStringLiteral("r20"));
+        QCOMPARE(wallet().count("cancel_send"), 0);
+        QVERIFY(!finished);
+        wallet().release();
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+    }
+
+    // Another app's send waiting on a signer is withdrawn once, for its asker: not again as the
+    // wallet's own.
+    void anAppsSendWaitingOnASignerIsWithdrawnOnce() {
+        start();
+        reviewed("d28");
+        m->tx_sender_module.answer("prepare", "{\"ok\":true,\"maxFee\":\"1\"}");
+        QTRY_VERIFY_WITH_TIMEOUT(parse(b->intentSendJson()).contains("fee"), 5000);
+        m->tx_sender_module.answer("send", "{\"ok\":true,\"requestId\":\"r21\",\"handle\":\"h21\"}");
+        b->acceptIntentSend("d28");
+        QTRY_COMPARE_WITH_TIMEOUT(b->pendingRequestId(), QStringLiteral("r21"), 5000);
+        QCOMPARE(unload(), async());
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
+        QCOMPARE(wallet().count("cancel_send_async"), 1);
+        QCOMPARE(answersTo("d28").size(), 1);
+    }
+
     // ---- reads: one at a time, and an older reply never lands over a newer one ----
 
     // A status read that takes longer than the poll's 1.5 s: the next tick used to send a second

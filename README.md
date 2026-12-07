@@ -125,9 +125,16 @@ its app hears how it ended if that is before `intents_module`'s deadline, or `ti
 For an app, `timeout` means not known, never "not sent". An answer whose call to
 `intents_module` gets no reply is sent again, up to three tries. When the app closes, the
 review on screen is declined, a send still being handed over is answered `timeout`, a send
-waiting on a signer is withdrawn and answered from that, and a request arriving meanwhile is
-answered `cancelled`; the app goes only once each answer's call has returned (one short try
-each). If `intents_module` restarts,
+waiting on a signer is withdrawn and answered from that, the wallet's own send waiting on a
+signer is withdrawn too (only the wallet's poll broadcasts it, so it could never go out), the
+requests the app made of other apps are withdrawn, and a request arriving meanwhile is answered `cancelled`. The app goes once
+each of those calls has returned (one short try each) and a send still with the sender has its
+reply, and is withdrawn if the sender took it; or after 8 s, whichever comes first, since the
+host waits 10 s. Whatever is still out then is left as it is: the sender may take up to two
+minutes, so a send it takes after that is not withdrawn, and neither is one in flight if the
+app crashes
+([logos-evm-tx-sender-module#18](https://github.com/logos-co/logos-evm-tx-sender-module/issues/18)).
+If `intents_module` restarts,
 its deliveries go with it: the review comes down unanswered (one whose send is being handed over,
 once the sender answers) and a send made for one is withdrawn. An app that cancels its request after the review is up doesn't take the review down:
 `intents_module` doesn't tell a provider yet

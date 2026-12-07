@@ -162,9 +162,15 @@ private:
     /// The submission `ticket` got no answer from the sender: whether the send was taken is not
     /// known, so the review ends and its asker hears `timeout`.
     void intentSendUnanswered(quint64 ticket);
-    /// A send the sender took after its submission had already ended: nobody hears how it ends,
-    /// so it is withdrawn.
-    void withdrawLateSend(const QString &reply);
+    /// A send nobody will follow: one the sender took after its submission had already ended,
+    /// or, as the app closes, the wallet's own still waiting on a signer. It is withdrawn; as the
+    /// app closes, asynchronously, and the unload waits for it.
+    void withdrawLateSend(const QString &requestId);
+    /// Run `withdrawal` on the next turn, out of a reply's stack; held until then (holdCleanup()).
+    void withdrawSoon(std::function<void()> withdrawal);
+    /// Something out may still leave a send or an ask to withdraw: the unload waits for it.
+    void holdCleanup();
+    void releaseCleanup();
     /// Withdraw the pending send. Refused once its broadcast is claimed, and then the poll says
     /// how it ends; `reportRefusal` puts that refusal on the wallet's error line.
     void withdrawPendingSend(bool reportRefusal);
@@ -191,6 +197,10 @@ private:
     void unloadCallDone();
     /// unloadFinished(), once, when the unload began and nothing it waits for is left.
     void finishUnloadIfDone();
+    /// The unload's time is up: it finishes with whatever is still out, which is logged.
+    void unloadDeadlinePassed();
+    /// The Timeout for a call made as the app closes: short, and never past the unload's deadline.
+    int unloadCallMs() const;
     void askHandoff(const QString &intent);
     /// The send waiting on a human, and the signer asked to look at it: every change of the
     /// approval handle goes through here.
@@ -283,6 +293,11 @@ private:
     /// aboutToUnload() ran, and its calls of its own (withdrawals) not answered yet.
     bool m_unloading = false;
     int m_unloadCalls = 0;
+    /// Calls whose reply may leave something to withdraw (a send to the sender, a request to
+    /// intents_module), and withdrawals queued: from before each starts until it is dealt with.
+    int m_cleanupHeld = 0;
+    /// Since aboutToUnload(): the unload's calls share what is left of its budget.
+    QElapsedTimer m_unloadClock;
     /// The unload is done: unloadFinished() was called, or aboutToUnload() returned Synchronous.
     /// A delivery from then on is refused, as an answer to it might never go out.
     bool m_unloaded = false;

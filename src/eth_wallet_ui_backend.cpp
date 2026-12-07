@@ -1,5 +1,6 @@
 #include "eth_wallet_ui_backend.h"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -38,6 +39,10 @@ constexpr int kAnswerAttempts = 3;
 constexpr int kAnswerRetryMs = 2000;
 // Each call made as the app closes: short, as the host waits for them only a little while.
 constexpr int kUnloadCallMs = 2000;
+// The host waits 10 s for an Asynchronous unload (kUnloadGraceMs, Basecamp and logos_host), then
+// tears the backend down. The unload ends inside that, whatever is still out, with room for the
+// host's coarse timer and the hops between the host's clock and this one.
+constexpr int kUnloadBudgetMs = 8000;
 } // namespace
 
 // Wired here rather than in onContextReady: a lane entered before its spinner and its re-run
@@ -534,6 +539,8 @@ void EthWalletUiBackend::applyHistoryReply(const QString &reply)
 
 void EthWalletUiBackend::setSweep(bool due)
 {
+    // A history read out when the unload began may still land: it starts no sweep.
+    due = due && !closing();
     if (!due)
         m_pendingPoll.stop();
     else if (!m_pendingPoll.isActive())
@@ -1233,22 +1240,21 @@ void EthWalletUiBackend::acceptIntentSend(QString requestId)
     const quint64 gen = m_dataGen;
     // No reply within the budget: the sender may or may not have taken it.
     QTimer::singleShot(kOneSendCallBudgetMs + 1, this, [this, ticket] { intentSendUnanswered(ticket); });
+    // Held until the reply, and what it leaves to withdraw, has been dealt with: an unload
+    // waits for it, up to its deadline. The sender may take far longer than that.
+    holdCleanup();
     modules().tx_sender_module.sendAsyncResult(toJsonCompact(checked.senderRequest),
         [this, slot, gen, dispatch, ticket](logos::AsyncResult<QString> res) {
+            const auto held = qScopeGuard([this] { releaseCleanup(); });
             m_intentSendInFlight.release(slot);
             const QString reply = res.ok() ? res.value : QString();
-            // The submission already ended, with no answer in time: its asker heard `timeout`.
-            // A send the sender took anyway is followed by nobody, so it is withdrawn.
+            // The submission already ended: with no answer in time, or as the app closed. Its
+            // asker heard `timeout`. A send the sender took anyway is followed by nobody, so it
+            // is withdrawn.
             if (!m_deliveries.submits(ticket)) {
                 if (replyOk(reply)) {
-                    // Held from now, if the app is closing: the turn below runs before it's gone.
-                    if (m_unloading)
-                        ++m_unloadCalls;
-                    QTimer::singleShot(0, this, [this, reply, held = m_unloading] {
-                        withdrawLateSend(reply);
-                        if (held)
-                            unloadCallDone();
-                    });
+                    const QString id = parseObject(reply).value(QStringLiteral("requestId")).toString();
+                    withdrawSoon([this, id] { withdrawLateSend(id); });
                 }
                 return;
             }
@@ -1303,7 +1309,12 @@ void EthWalletUiBackend::acceptIntentSend(QString requestId)
             if (!m_deliveredAt.contains(dispatch)) {
                 m_deliveries.settled(sent.requestId);
                 settle(dispatch);
-                QTimer::singleShot(0, this, [this] { withdrawPendingSend(false); });
+                withdrawSoon([this, id = sent.requestId] {
+                    if (m_unloading)
+                        withdrawLateSend(id);
+                    else
+                        withdrawPendingSend(false);
+                });
                 return;
             }
             // Declined while it was with the sender: withdrawn before any signer is asked, and
@@ -1335,26 +1346,50 @@ void EthWalletUiBackend::intentSendUnanswered(quint64 ticket)
                                 "Check the Signer before sending again."));
 }
 
-void EthWalletUiBackend::withdrawLateSend(const QString &reply)
+void EthWalletUiBackend::withdrawSoon(std::function<void()> withdrawal)
 {
-    const QString id = parseObject(reply).value(QStringLiteral("requestId")).toString();
+    holdCleanup();
+    QTimer::singleShot(0, this, [this, withdrawal = std::move(withdrawal)] {
+        withdrawal();
+        releaseCleanup();
+    });
+}
+
+void EthWalletUiBackend::holdCleanup()
+{
+    ++m_cleanupHeld;
+}
+
+void EthWalletUiBackend::releaseCleanup()
+{
+    --m_cleanupHeld;
+    finishUnloadIfDone();
+}
+
+void EthWalletUiBackend::withdrawLateSend(const QString &id)
+{
     if (id.isEmpty())
         return;
-    // The app is closing: no synchronous call now, and the unload waits for this one.
+    // The app is closing: no synchronous call now, and the unload waits for this one. Once the
+    // unload is done the host may be tearing the backend down, so nothing more starts.
     if (m_unloading) {
+        if (m_unloaded) {
+            qWarning().noquote() << "eth_wallet_ui: send" << id << "taken after the app closed is not withdrawn";
+            return;
+        }
         if (!isContextReady())
             return;
         ++m_unloadCalls;
         modules().eth_wallet_backend.cancel_sendAsyncResult(id,
             [this, id](logos::AsyncResult<QString> r) {
                 if (sendPolled(r.ok() ? r.value : QString()).settled)
-                    qInfo().noquote() << "eth_wallet_ui: send" << id << "taken as the app closed is withdrawn";
+                    qInfo().noquote() << "eth_wallet_ui: send" << id << "withdrawn as the app closed";
                 else
-                    qWarning().noquote() << "eth_wallet_ui: send" << id << "taken as the app closed was not withdrawn:"
+                    qWarning().noquote() << "eth_wallet_ui: send" << id << "not withdrawn as the app closed:"
                                          << (r.ok() ? replyError(r.value) : QString::fromStdString(r.error.code));
                 unloadCallDone();
             },
-            Timeout(kUnloadCallMs));
+            Timeout(unloadCallMs()));
         return;
     }
     // Refused once its broadcast is claimed: a signer approved it in the meantime.
@@ -1518,8 +1553,11 @@ void EthWalletUiBackend::askThrough(IntentAsk &ask, const QString &intent, const
         return;
     }
     const int n = ask.number;
+    // Held until the reply: one that comes as the app closes names a request to withdraw.
+    holdCleanup();
     modules().bind_intents(kIntentsModule).requestAsyncResult(intent, toJsonCompact(params),
         [this, &ask, n, publish](logos::AsyncResult<QString> reply) {
+            const auto held = qScopeGuard([this] { releaseCleanup(); });
             IntentAsk::Open stale;
             const QJsonObject s = ask.requested(n, reply.ok(), parseObject(reply.value), &stale);
             withdraw(stale);
@@ -1558,13 +1596,20 @@ LogosShutdown EthWalletUiBackend::aboutToUnload()
 {
     // The review on screen is declined, a send still being handed over is not known, and one
     // waiting on a signer is withdrawn (nothing polls it once the app is gone) and answered from
-    // that. Each ask this app made is withdrawn. An answer waiting to be sent again goes now.
-    // Done once every delivery taken has had its answer's reply (each call has a Timeout, so
-    // this is bounded), a delivery taken from now on included, and each withdrawal its own.
+    // that. So is the wallet's own send waiting on a signer: only a poll broadcasts it, so even
+    // approved it would never go out, and it would hold its nonce. Each ask this app made is
+    // withdrawn. An answer waiting to be sent again goes now.
+    // Done once every delivery taken has had its answer's reply, a delivery taken from now on
+    // included, each withdrawal its own, and each send or ask still out its reply (holdCleanup());
+    // or at kUnloadBudgetMs, with whatever is still out. A send the sender takes after that is
+    // left pending: the sender may take far longer than the host waits.
     m_unloading = true;
+    m_unloadClock.start();
+    QTimer::singleShot(kUnloadBudgetMs, Qt::PreciseTimer, this, [this] { unloadDeadlinePassed(); });
     // Nothing new starts from here: no poll, no read, no send (closing()).
     for (QTimer *t : {&m_accountsPoll, &m_sendPoll, &m_pendingPoll, &m_vpPoll, &m_quotePoll})
         t->stop();
+    setSweep(false);
     ++m_unloadCalls;  // this call's own, until everything below is on its way
     const IntentDeliveries::Unloaded held = m_deliveries.unload();
     m_deliveredAt.clear();
@@ -1583,10 +1628,13 @@ LogosShutdown EthWalletUiBackend::aboutToUnload()
                     : IntentAnswer{false, QJsonObject{}, QStringLiteral("timeout")};
                 respondIntent(dispatch, a.ok, a.result, a.error);
             },
-            Timeout(kUnloadCallMs));
+            Timeout(unloadCallMs()));
     } else {
         respondIntent(held.sending, false, QJsonObject{}, QStringLiteral("timeout"));
     }
+    const QString own = pendingRequestId();
+    if (!own.isEmpty() && own != held.sendRequestId)
+        withdrawLateSend(own);
     for (IntentAsk *ask : {&m_handoffAsk, &m_unlockAsk, &m_approvalAsk})
         withdrawOnUnload(ask->drop());
     const auto retries = std::exchange(m_answerRetries, {});
@@ -1600,9 +1648,14 @@ void EthWalletUiBackend::withdrawOnUnload(const IntentAsk::Open &open)
 {
     if (open.handle.isEmpty() || !isContextReady())
         return;
+    // The unload is done and the host may be tearing the backend down: nothing more starts.
+    if (m_unloaded) {
+        qWarning().noquote() << "eth_wallet_ui: request" << open.handle << "answered after the app closed is not withdrawn";
+        return;
+    }
     ++m_unloadCalls;
     modules().bind_intents(kIntentsModule).cancelAsyncResult(open.handle, open.receipt,
-        [this](logos::AsyncResult<QString>) { unloadCallDone(); }, Timeout(kUnloadCallMs));
+        [this](logos::AsyncResult<QString>) { unloadCallDone(); }, Timeout(unloadCallMs()));
 }
 
 void EthWalletUiBackend::settle(const QString &dispatch)
@@ -1618,9 +1671,26 @@ void EthWalletUiBackend::unloadCallDone()
     finishUnloadIfDone();
 }
 
+int EthWalletUiBackend::unloadCallMs() const
+{
+    return std::clamp(kUnloadBudgetMs - int(m_unloadClock.elapsed()), 1, kUnloadCallMs);
+}
+
+void EthWalletUiBackend::unloadDeadlinePassed()
+{
+    if (m_unloaded)
+        return;
+    qWarning().noquote() << QStringLiteral("eth_wallet_ui: closing after %1 ms with %2 call(s), %3 answer(s) and %4 "
+                                           "send or ask call(s) still out; a send the sender takes now is not "
+                                           "withdrawn")
+                                .arg(kUnloadBudgetMs).arg(m_unloadCalls).arg(m_unanswered.size()).arg(m_cleanupHeld);
+    m_unloaded = true;
+    unloadFinished();
+}
+
 void EthWalletUiBackend::finishUnloadIfDone()
 {
-    if (!m_unloading || m_unloaded || m_unloadCalls > 0 || !m_unanswered.isEmpty())
+    if (!m_unloading || m_unloaded || m_unloadCalls > 0 || m_cleanupHeld > 0 || !m_unanswered.isEmpty())
         return;
     // Before unloadFinished(): from here deliver() refuses (see there). This is also what makes
     // aboutToUnload() return Synchronous.
@@ -1630,8 +1700,13 @@ void EthWalletUiBackend::finishUnloadIfDone()
 
 void EthWalletUiBackend::withdraw(const IntentAsk::Open &open)
 {
-    // Closing, the unload withdrew every ask already.
-    if (open.handle.isEmpty() || !isContextReady() || closing())
+    // Closing, the unload waits for it: a request whose handle came after the unload withdrew
+    // the asks it knew of.
+    if (m_unloading) {
+        withdrawOnUnload(open);
+        return;
+    }
+    if (open.handle.isEmpty() || !isContextReady())
         return;
     modules().bind_intents(kIntentsModule).cancelAsyncResult(open.handle, open.receipt,
         [](logos::AsyncResult<QString>) {}, Timeout(kIntentsCallMs));
@@ -1736,5 +1811,5 @@ void EthWalletUiBackend::sendIntentAnswer(const QString &dispatch, bool ok, cons
                 sendIntentAnswer(dispatch, a.ok, a.dataJson, a.error, a.attempt);
             });
         },
-        Timeout(m_unloading ? kUnloadCallMs : kIntentsCallMs));
+        Timeout(m_unloading ? unloadCallMs() : kIntentsCallMs));
 }
