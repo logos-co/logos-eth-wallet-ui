@@ -48,6 +48,34 @@ test("backend module: no ui-host deprecation for the app", async () => {
   if (hit) throw new Error(`deprecation logged: ${hit}`);
 });
 
+// A review's Confirm waits until the backend's sendSubmitting goes down, which it does at the end
+// of every submit, refused ones included: here eth_wallet_backend refuses a send from no account.
+// Two at once: one may arrive inside the other's sync send and be refused as busy; both end.
+test("backend module: every submit ends with sendSubmitting down, and the review is given back", async (app) => {
+  const view = (expression) => evalOn(app, "ethWalletRoot", expression);
+  await view(`Qt.createQmlObject('import QtQuick; Item { id: w; objectName: "submitWatch"; property int ups: 0; ` +
+             `property int downs: 0; Connections { target: root.backend; function onSendSubmittingChanged() { ` +
+             `if (root.backend.sendSubmitting) w.ups++; else w.downs++ } } }', root)`);
+  const seen = async () => (await evalOn(app, "submitWatch", "ups + ',' + downs")).split(",").map(Number);
+  const request = JSON.stringify(JSON.stringify({ chainId: 11155111, to: "0x1234567890123456789012345678901234567890", amount: "0.01" }));
+  for (const calls of [`root.backend.submitSend(${request})`,
+                       `root.backend.submitSend(${request}); root.backend.submitSend(${request})`]) {
+    const [before] = await seen();
+    await view(`sendReview.open(); sendReview.shownError = ""; root.sendSubmittedFrom = "send"; root.sendSubmitting = true; ${calls}`);
+    const ended = async () => {
+      const [ups, downs] = await seen();
+      if (ups <= before || ups !== downs) throw new Error(`sendSubmitting up ${ups}, down ${downs}, before ${before}`);
+      if (await view("root.backend.sendSubmitting") !== false) throw new Error("the backend still submitting");
+    };
+    await app.waitFor(ended, { timeout: 30000, interval: 250, description: "the submits to end" });
+    await new Promise((r) => setTimeout(r, 1000));
+    await ended();
+    if (await view("sendReview.busy") !== false) throw new Error("the review still busy");
+    if (await view("root.sendSubmitting") !== false) throw new Error("the view still waiting");
+    await view("sendReview.close()");
+  }
+});
+
 test("backend module: no stopped panel", async (app) => {
   const res = await app.findByProperty("objectName", "appStopped.root");
   const shown = (res.matches ?? []).filter((m) => m.visible !== false);

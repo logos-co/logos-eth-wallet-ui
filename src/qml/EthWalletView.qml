@@ -72,8 +72,12 @@ Item {
     // True from the click until the backend has either taken the send or refused it. The
     // gap is real work — pricing, a nonce reservation and the keystore's approval record —
     // and it happens with the dialog still up and nothing moving, so a user cannot tell a
-    // slow send from a click that missed. Cleared by both outcomes below.
+    // slow send from a click that missed. Cleared below as the backend's `sendSubmitting`
+    // goes down, whatever the submit came to, or as the backend goes away.
     property bool sendSubmitting: false
+    // Busy from the click (the backend's word reaches the view late) until the backend says
+    // the submit is over. A review can't be put away meanwhile, so nothing else ends it.
+    readonly property bool sendBusy: sendSubmitting || (ready && backend.sendSubmitting === true)
     // Which review's Confirm is in flight, "send" or "resend": its refusal is shown there.
     property string sendSubmittedFrom: ""
 
@@ -202,6 +206,18 @@ Item {
                 root.sendErrorSeen = ""
             }
         }
+        // Every submit ends here, taken or refused, with words or with none (a refusal worded
+        // for an account the selection left is withdrawn with it). A refusal in the words
+        // already up changed nothing else, so they are said here.
+        function onSendSubmittingChanged() {
+            if (root.backend.sendSubmitting) return
+            if (root.sendSubmitting && root.backend.sendError.length > 0) {
+                var d = root.sendSubmittedFrom === "resend" ? resendReviewDialog : sendReview
+                d.shownError = Errors.human(root.backend.sendError)
+            }
+            root.sendSubmitting = false
+            root.resendSubmitted = false
+        }
         function onContactsErrorChanged() { if (root.backend.contactsError === "") root.contactsErrorSeen = "" }
 
         // A new send waiting on a signer starts with no note about the last one.
@@ -230,7 +246,15 @@ Item {
         root.declinedReview = id
         root.backend.declineIntentSend(id)
     }
-    onReadyChanged: if (root.ready) root.showIntentReview()
+    onReadyChanged: {
+        if (root.ready) {
+            root.showIntentReview()
+            return
+        }
+        // The backend that would have ended a submit is gone.
+        root.sendSubmitting = false
+        root.resendSubmitted = false
+    }
 
     // The picker follows the backend's selection, including the re-select loadAccounts makes
     // when an account leaves the keystore. At root scope for the same reason as above.
@@ -2591,14 +2615,14 @@ Item {
                                             Layout.alignment: Qt.AlignVCenter
                                             implicitWidth: Theme.size.iconMedium
                                             implicitHeight: Theme.size.iconMedium
-                                            visible: root.sendSubmitting
+                                            visible: root.sendBusy
                                             running: visible
                                             ringColor: Theme.palette.textSecondary
                                         },
                                         LogosButton {
                                             objectName: "sendSubmitButton"
                                             text: root.netKnown ? "Send on " + root.networkLabel() : "Send"
-                                            enabled: root.ready && !root.sendPending && !root.sendSubmitting
+                                            enabled: root.ready && !root.sendPending && !root.sendBusy
                                                      && sendForm.q.ok === true && advanced.error.length === 0
                                             onClicked: sendReview.open()
                                         }
@@ -4263,7 +4287,7 @@ Item {
         onOpened: shownError = ""
         onClosed: shownError = ""
         confirmText: "Confirm send"
-        busy: root.sendSubmitting
+        busy: root.sendBusy
         confirmEnabled: root.ready && !root.sendPending && sendForm.q.ok === true
         onConfirmed: {
             shownError = ""
@@ -4296,7 +4320,7 @@ Item {
         onOpened: shownError = ""
         onClosed: shownError = ""
         confirmText: "Resend"
-        busy: root.sendSubmitting
+        busy: root.sendBusy
         confirmEnabled: root.ready && !root.sendPending
         onConfirmed: {
             shownError = ""

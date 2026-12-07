@@ -5,6 +5,7 @@
 #include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 
@@ -66,13 +67,15 @@ public:
 
     /// intents_module's delivery, through the generated glue, which takes it from
     /// intents_module only. `evm.transactions.send` is put up for review, and answered once the
-    /// human declines it, its send settles or its deadline passes.
+    /// human declines it, its send settles or its deadline passes. Taken while the app closes,
+    /// it is answered cancelled; once the unload is done, it is refused.
     QString deliver(const QString &dispatch, const QString &intent, const QString &paramsJson,
                     const QString &requester);
 
 protected:
     void onContextReady() override;
     /// The app is closing: what it holds with intents_module ends, and the other side hears so.
+    /// Asynchronous until every delivery taken has had its answer's reply.
     LogosShutdown aboutToUnload() override;
 
 private:
@@ -144,6 +147,9 @@ private:
 
     /// Surface a backend refusal verbatim on the wallet's own error line.
     bool failed(const QString &reply, const QString &context);
+    /// True once the app is closing: nothing new starts, no read, poll, send or ask. A `what`
+    /// that would have started is logged.
+    bool closing(const char *what = nullptr) const;
 
     /// Check a delivered request and, when it passes, put it up for review and price it.
     void openIntentReview(const QString &requestJson, const QString &dispatch);
@@ -156,9 +162,19 @@ private:
     /// The submission `ticket` got no answer from the sender: whether the send was taken is not
     /// known, so the review ends and its asker hears `timeout`.
     void intentSendUnanswered(quint64 ticket);
-    /// A send the sender took after its submission had already ended: nobody hears how it ends,
-    /// so it is withdrawn.
-    void withdrawLateSend(const QString &reply);
+    /// A send nobody will follow: one the sender took after its submission had already ended,
+    /// or, as the app closes, the wallet's own pending one. It is withdrawn; as the app closes,
+    /// only if a read says it still waits on a signer (endSendOnUnload()).
+    void withdrawLateSend(const QString &requestId);
+    /// As the app closes: read send `requestId` once, which broadcasts it if approved, and withdraw
+    /// it only if the read says it still waits on a signer; with no answer it is left as it is.
+    /// `ended` gets the last reply (empty for none); the unload waits for both calls.
+    void endSendOnUnload(const QString &requestId, std::function<void(const QString &reply)> ended);
+    /// Run `withdrawal` on the next turn, out of a reply's stack; held until then (holdCleanup()).
+    void withdrawSoon(std::function<void()> withdrawal);
+    /// Something out may still leave a send or an ask to withdraw: the unload waits for it.
+    void holdCleanup();
+    void releaseCleanup();
     /// Withdraw the pending send. Refused once its broadcast is claimed, and then the poll says
     /// how it ends; `reportRefusal` puts that refusal on the wallet's error line.
     void withdrawPendingSend(bool reportRefusal);
@@ -178,11 +194,17 @@ private:
     /// few times, before the ask ends as failed: the request may well have been answered.
     void fetchIntentResult(IntentAsk &ask, const QString &handle, const Publish &publish, int attempt = 1);
     void withdraw(const IntentAsk::Open &open);
-    /// One try each, briefly, as the app closes; `done` runs when intents_module has replied or
-    /// the call timed out. False when nothing was started (nothing held, or no context).
-    bool answerOnUnload(const QString &dispatch, bool ok, const QJsonObject &data, const QString &error,
-                        const std::function<void()> &done);
-    bool withdrawOnUnload(const IntentAsk::Open &open, const std::function<void()> &done);
+    /// Withdraw an ask as the app closes; the unload waits for intents_module's reply.
+    void withdrawOnUnload(const IntentAsk::Open &open);
+    /// `dispatch` needs nothing more: its answer's call returned, or nobody waits for it.
+    void settle(const QString &dispatch);
+    void unloadCallDone();
+    /// unloadFinished(), once, when the unload began and nothing it waits for is left.
+    void finishUnloadIfDone();
+    /// The unload's time is up: it finishes with whatever is still out, which is logged.
+    void unloadDeadlinePassed();
+    /// The Timeout for a call made as the app closes: short, and never past the unload's deadline.
+    int unloadCallMs() const;
     void askHandoff(const QString &intent);
     /// The send waiting on a human, and the signer asked to look at it: every change of the
     /// approval handle goes through here.
@@ -192,7 +214,8 @@ private:
     /// Empty `dispatch`: none waiting.
     void respondIntent(const QString &dispatch, bool ok, const QJsonObject &data, const QString &error);
     /// One try at handing intents_module an answer. A reply either way is final; a call that
-    /// got no reply is tried again, a few times.
+    /// got no reply is tried again, a few times, but not once the app is closing. `dispatch`
+    /// settles when the last try has returned.
     void sendIntentAnswer(const QString &dispatch, bool ok, const QString &dataJson, const QString &error,
                           int attempt);
     /// The pending send settled: the delivery waiting on it hears how.
@@ -217,6 +240,10 @@ private:
     quint64 m_registryGen = 0;
     /// Polls a pending send until it settles. Stopped once nothing is in flight.
     QTimer m_sendPoll;
+    /// A `send_status` read is out: one at a time.
+    bool m_sendPolling = false;
+    /// Counts address-book reads, so only the newest started applies.
+    quint64 m_contactsRead = 0;
     QTimer m_accountsPoll;
     InFlight m_accountsRead;
     /// Sweeps broadcast transactions for receipts. Runs only while a row is pending.
@@ -257,9 +284,27 @@ private:
     InFlight m_intentPriceInFlight;
     /// The request id the pricing under way is for. Empty once it has ended.
     QString m_intentPricingFor;
-    /// The wallet's own send is being handed to the backend. `send` is SYNC and dispatches
-    /// queued events inline, so an intent's send could start inside it.
-    bool m_sendSubmitting = false;
+    /// Deliveries taken whose answer's call hasn't returned: from deliver() until then, or until
+    /// nobody waits for them (intents_module started over). The unload waits for them all.
+    QSet<QString> m_unanswered;
+    struct PendingAnswer {
+        bool ok = false;
+        QString dataJson, error;
+        int attempt = 1;
+    };
+    /// Answers whose call got no reply, by dispatch, waiting to be sent again.
+    QHash<QString, PendingAnswer> m_answerRetries;
+    /// aboutToUnload() ran, and its calls of its own (withdrawals) not answered yet.
+    bool m_unloading = false;
+    int m_unloadCalls = 0;
+    /// Calls whose reply may leave something to withdraw (a send to the sender, a request to
+    /// intents_module), and withdrawals queued: from before each starts until it is dealt with.
+    int m_cleanupHeld = 0;
+    /// Since aboutToUnload(): the unload's calls share what is left of its budget.
+    QElapsedTimer m_unloadClock;
+    /// The unload is done: unloadFinished() was called, or aboutToUnload() returned Synchronous.
+    /// A delivery from then on is refused, as an answer to it might never go out.
+    bool m_unloaded = false;
     IntentAsk m_handoffAsk;
     IntentAsk m_unlockAsk;
     IntentAsk m_approvalAsk;

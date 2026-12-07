@@ -362,12 +362,12 @@ print("   entry (the verdict can have moved since the last quote, so entering re
 sites = [l.strip() for l in send.splitlines()
          if "reprice" in l and not l.strip().startswith("//")]
 check("the re-price hangs off the request and the entry, nowhere else", len(sites), 3)
-# `sendSubmitting` JOINED this binding rather than replacing anything in it: the gap between
+# `sendBusy` JOINED this binding rather than replacing anything in it: the gap between
 # the click and the shell's chooser is real work with the form still up, and a second click
 # in it would price and reserve a nonce twice.
 check("and Submit is armed by a quote that priced THIS form, and disarmed by a click in flight",
       qml_binding("sendSubmitButton", "enabled"),
-      "enabled: root.ready && !root.sendPending && !root.sendSubmitting "
+      "enabled: root.ready && !root.sendPending && !root.sendBusy "
       "&& sendForm.q.ok === true && advanced.error.length === 0")
 print("   Send opens the review; only the review's Confirm submits, and it submits the form")
 check("Send opens the review rather than submitting",
@@ -819,7 +819,7 @@ check("...nothing is undone for a press that took no ticket",
 check("...its lapse is armed before the call: a reply that never comes ends it as not known",
       in_order(accept, "intentSendUnanswered(ticket)", "sendAsyncResult("), True)
 check("...the reply checks its ticket before it touches the review or the deliveries",
-      in_order(accept, "sendAsyncResult(", "if (!m_deliveries.submits(ticket))", "withdrawLateSend(reply)",
+      in_order(accept, "sendAsyncResult(", "if (!m_deliveries.submits(ticket))", "withdrawLateSend(id)",
                "setIntentSendSubmitting(false)"), True)
 check("...and no reply after a call that may have reached the sender is not a refusal: Send again could send twice",
       in_order(accept, "if (!res.ok() && callMayHaveReachedSender(callError))", "intentSendUnanswered(ticket)",
@@ -839,14 +839,16 @@ check("...and Send starts only while the whole submission, to its lapse, fits be
       "deliveryCanStillSend(at->elapsed(), kOneSendCallBudgetMs + 1)" in accept, True)
 print("   one send at a time across the wallet's own Send and another app's")
 check("submitSend refuses while any send is being handed over or waits on a signer",
-      in_order(fn_body("submitSend"), "m_sendSubmitting || !pendingRequestId().isEmpty()",
+      in_order(fn_body("submitSend"), "another || !pendingRequestId().isEmpty()",
                "!m_deliveries.submitting.isEmpty()", "return;", ".send(requestJson"), True)
-check("...and marks its own sync send, which dispatches events inline",
-      in_order(fn_body("submitSend"), "m_sendSubmitting = true", ".send(requestJson", "m_sendSubmitting = false"),
+check("...and holds sendSubmitting up until it returns, however it ends, its sync send included",
+      in_order(fn_body("submitSend"), "const bool another = sendSubmitting();", "setSendSubmitting(true);",
+               "qScopeGuard", "if (!another)", "setSendSubmitting(false);", "ScopedState s = scopeSnapshot();",
+               ".send(requestJson"),
       True)
 check("an app's Send is refused while the wallet's own is being handed over",
-      "!pendingRequestId().isEmpty() || m_sendSubmitting" in accept
-      and "m_sendSubmitting" in fn_body("openIntentReview"), True)
+      "!pendingRequestId().isEmpty() || sendSubmitting()" in accept
+      and "sendSubmitting()" in fn_body("openIntentReview"), True)
 print("   the sync calls on a pending send stand down if it settled inside them")
 check("withdrawPendingSend checks the send it asked about after the call",
       in_order(fn_body("withdrawPendingSend"), "const QString id = pendingRequestId()", "cancel_send(id)",
@@ -859,15 +861,56 @@ print("   either way is final")
 print("   the app closing ends what it holds with intents_module, and says so")
 unload = fn_body("aboutToUnload")
 check("aboutToUnload answers the deliveries it holds, from the deliveries' own rule",
-      in_order(unload, "m_deliveries.unload()", 'answerOnUnload(held.declined, false, QJsonObject{}, QStringLiteral("cancelled")',
-               'answerOnUnload(held.unknown, false, QJsonObject{}, QStringLiteral("timeout")'), True)
+      in_order(unload, "m_deliveries.unload()", 'respondIntent(held.declined, false, QJsonObject{}, QStringLiteral("cancelled")',
+               'respondIntent(held.unknown, false, QJsonObject{}, QStringLiteral("timeout")'), True)
 check("...withdraws a send waiting on a signer, and answers from how that went",
-      in_order(unload, "cancel_sendAsyncResult(requestId", "answerFromOutcome(", "answerOnUnload(dispatch"), True)
+      in_order(unload, "endSendOnUnload(requestId", "answerFromOutcome(", "respondIntent(dispatch, a.ok"), True)
+check("...reading it first, so one approved just before is broadcast, and withdrawing only one the read says still waits",
+      in_order(code[code.find("EthWalletUiBackend::endSendOnUnload("):code.find("EthWalletUiBackend::declineIntentSend(")],
+               "if (m_unloaded", "send_statusAsyncResult(requestId",
+               "QLatin1String(\"awaitingApproval\")", "if (!waiting || m_unloaded",
+               "cancel_sendAsyncResult(requestId"), True)
 check("...withdraws each ask it made",
       "for (IntentAsk *ask : {&m_handoffAsk, &m_unlockAsk, &m_approvalAsk})" in unload
-      and "withdrawOnUnload(ask->drop(), done)" in unload, True)
-check("...and tells the host it is done only when all of them are",
-      in_order(unload, "if (--*waiting == 0)", "unloadFinished()", "LogosShutdown::Asynchronous"), True)
+      and "withdrawOnUnload(ask->drop())" in unload, True)
+check("...and one whose handle comes after it: a request is held until its reply, and withdrawn as the app closes",
+      in_order(fn_body("askThrough"), "holdCleanup();", "requestAsyncResult(", "qScopeGuard([this] { releaseCleanup(); })",
+               "withdraw(stale)")
+      and in_order(fn_body("withdraw"), "if (m_unloading)", "withdrawOnUnload(open)", "return;"), True)
+check("...and the wallet's own send waiting on a signer, once: not the one it withdraws for an app",
+      in_order(unload, "endSendOnUnload(requestId", "const QString own = pendingRequestId();",
+               "own != held.sendRequestId", "withdrawLateSend(own)"), True)
+check("...sends an answer waiting to be retried at once",
+      in_order(unload, "std::exchange(m_answerRetries, {})", "sendIntentAnswer(it.key()"), True)
+check("...and tells the host it is done only when all of them are, or at its deadline",
+      in_order(unload, "m_unloading = true", "++m_unloadCalls", "unloadCallDone()", "LogosShutdown::Asynchronous")
+      and in_order(fn_body("finishUnloadIfDone"), "m_unloadCalls > 0 || m_cleanupHeld > 0 || !m_unanswered.isEmpty()",
+                   "unloadFinished()"),
+      True)
+check("...a deadline inside the host's 10 s, on a precise timer, and the calls made as the app closes share what is left",
+      in_order(unload, "m_unloadClock.start()", "QTimer::singleShot(kUnloadBudgetMs, Qt::PreciseTimer, this",
+               "unloadDeadlinePassed()")
+      and re.search(r"constexpr int kUnloadBudgetMs = [0-8]\d{3};", code) is not None
+      and in_order(fn_body("unloadDeadlinePassed"), "if (m_unloaded)", "m_unloaded = true", "unloadFinished()")
+      and "kUnloadCallMs" not in fn_body("withdrawOnUnload") + fn_body("sendIntentAnswer"), True)
+check("...a send to the sender is held from before the call until its reply, and a withdrawal it queues, is dealt with",
+      in_order(accept, "holdCleanup();", "sendAsyncResult(", "qScopeGuard([this] { releaseCleanup(); })",
+               "withdrawSoon(")
+      and in_order(code[code.find("EthWalletUiBackend::withdrawSoon("):code.find("EthWalletUiBackend::holdCleanup(")],
+                   "holdCleanup();", "QTimer::singleShot(0, this", "withdrawal();", "releaseCleanup();"), True)
+check("...ends a receipt sweep, and a history read landing later starts none",
+      in_order(unload, "m_unloading = true", "t->stop();", "setSweep(false);")
+      and in_order(fn_body("setSweep"), "due = due && !closing();", "if (!due)"), True)
+print("   every delivery taken is held until its answer's call returned, one taken while closing too")
+deliver = fn_body("deliver")
+check("deliver refuses once the unload is done, and holds every delivery it takes before then",
+      in_order(deliver, "if (m_unloaded)", "return QStringLiteral(\"{\\\"ok\\\":false}\")", "m_unanswered.insert(dispatch)",
+               "if (m_unloading)"), True)
+check("...done meaning the flag is set before the host is told",
+      in_order(fn_body("finishUnloadIfDone"), "m_unloaded = true", "unloadFinished()"), True)
+check("...and answers one taken while closing, never refusing it",
+      in_order(deliver, "if (m_unloading)", 'respondIntent(dispatch, false, QJsonObject{}, QStringLiteral("cancelled"))',
+               "return QStringLiteral(\"{\\\"ok\\\":true}\")"), True)
 print("   reading an ask's answer again when the call got no reply")
 check("fetchIntentResult retries a call with no reply before ending the ask",
       in_order(fn_body("fetchIntentResult"), "resultAsyncResult(", "if (!reply.ok() && attempt < kAnswerAttempts)",
@@ -880,7 +923,8 @@ check("respondIntent hands its answer to sendIntentAnswer",
       "sendIntentAnswer(dispatch, ok, toJsonCompact(data)" in fn_body("respondIntent"), True)
 check("...which reads the reply, and tries again only when there was none",
       in_order(fn_body("sendIntentAnswer"), "respondAsyncResult(", "if (res.ok() && !res.value.isEmpty())",
-               "return;", "attempt >= kAnswerAttempts", "sendIntentAnswer(dispatch, ok, dataJson, error, attempt + 1)"),
+               "settle(dispatch)", "return;", "attempt >= kAnswerAttempts", "settle(dispatch)",
+               "m_answerRetries.insert(dispatch", "sendIntentAnswer(dispatch, a.ok, a.dataJson, a.error, a.attempt)"),
       True)
 check("...and the send button waits on the pricing",
       "!root.intentSendPricing" in qml_binding("intentSendDialog", "confirmEnabled"), True)

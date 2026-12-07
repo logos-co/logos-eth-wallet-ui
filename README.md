@@ -123,7 +123,22 @@ before then and starts no send that could answer after it. A send still waiting 
 is withdrawn if the sender still can; one already being broadcast is followed to its end, and
 its app hears how it ended if that is before `intents_module`'s deadline, or `timeout` if not.
 For an app, `timeout` means not known, never "not sent". An answer whose call to
-`intents_module` gets no reply is sent again, up to three tries. If `intents_module` restarts,
+`intents_module` gets no reply is sent again, up to three tries. When the app closes, the
+review on screen is declined, a send still being handed over is answered `timeout`, and each
+pending send, another app's or the wallet's own, is read once (only the wallet's poll
+broadcasts it, so once the app is gone nothing would). The read broadcasts one already approved
+if the approval, the signatures and the verified-proxy gate all pass within it. A send it
+reports still pending (waiting on a signer, or approved but held by the gate) is withdrawn. One
+it gets no answer about in its short try, or that it refuses without finality, is left as it is,
+holding its nonces; another app's send is answered from that. The
+requests the app made of other apps are withdrawn, and a request arriving meanwhile is answered `cancelled`. The app goes once
+each of those calls has returned (one short try each) and a send still with the sender has its
+reply, and is read and withdrawn as above if the sender took it; or after 8 s, whichever comes first, since the
+host waits 10 s. Whatever is still out then is left as it is: the sender may take up to two
+minutes, so a send it takes after that is not withdrawn, and neither is one in flight if the
+app crashes
+([logos-evm-tx-sender-module#18](https://github.com/logos-co/logos-evm-tx-sender-module/issues/18)).
+If `intents_module` restarts,
 its deliveries go with it: the review comes down unanswered (one whose send is being handed over,
 once the sender answers) and a send made for one is withdrawn. An app that cancels its request after the review is up doesn't take the review down:
 `intents_module` doesn't tell a provider yet
@@ -181,6 +196,10 @@ and select is one in a phone-wide window, and that none is at 1180 px.
 `doctests/eth-wallet-ui-e2e.test.yaml` builds the actual plugin and its seven
 core modules, including `evm_assets_module`, then checks the empty-wallet UI through the QML
 inspector.
+
+`nix build .#checks.<system>.backend` compiles the backend against fake clients
+(`tests/backend/fakes`) and drives its deliveries, its answers to `intents_module` and its unload
+(`tests/backend/backend_test.cpp`); CI runs it.
 
 `nix run .#ui-tests` runs `tests/*.mjs` in Basecamp: the backend as a core module, the
 intents through `intents_module` both ways (with the probe app in `tests/fixtures/intent-probe`,

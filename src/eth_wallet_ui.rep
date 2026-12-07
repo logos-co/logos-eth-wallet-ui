@@ -139,6 +139,10 @@ class EthWalletUi
     // Errors from the Send path only. Separate from lastError because the Send dialog is
     // modal: a message written to lastError renders behind the scrim, where nobody is looking.
     PROP(QString sendError="" READONLY)
+    // The wallet's own send is being handed to the backend: up from submitSend() until it
+    // returns, whatever it came to (taken, refused with words, or refused with none when the
+    // selection moved under it). A review's Confirm waits on it going down.
+    PROP(bool sendSubmitting=false READONLY)
     // True when the last automatic fee refresh failed. The previous quote stays on screen —
     // the send is re-priced by the backend at submit time regardless — but the view says so.
     PROP(bool quoteStale=false READONLY)
