@@ -861,15 +861,29 @@ print("   either way is final")
 print("   the app closing ends what it holds with intents_module, and says so")
 unload = fn_body("aboutToUnload")
 check("aboutToUnload answers the deliveries it holds, from the deliveries' own rule",
-      in_order(unload, "m_deliveries.unload()", 'answerOnUnload(held.declined, false, QJsonObject{}, QStringLiteral("cancelled")',
-               'answerOnUnload(held.unknown, false, QJsonObject{}, QStringLiteral("timeout")'), True)
+      in_order(unload, "m_deliveries.unload()", 'respondIntent(held.declined, false, QJsonObject{}, QStringLiteral("cancelled")',
+               'respondIntent(held.unknown, false, QJsonObject{}, QStringLiteral("timeout")'), True)
 check("...withdraws a send waiting on a signer, and answers from how that went",
-      in_order(unload, "cancel_sendAsyncResult(requestId", "answerFromOutcome(", "answerOnUnload(dispatch"), True)
+      in_order(unload, "cancel_sendAsyncResult(requestId", "answerFromOutcome(", "respondIntent(dispatch, a.ok"), True)
 check("...withdraws each ask it made",
       "for (IntentAsk *ask : {&m_handoffAsk, &m_unlockAsk, &m_approvalAsk})" in unload
-      and "withdrawOnUnload(ask->drop(), done)" in unload, True)
+      and "withdrawOnUnload(ask->drop())" in unload, True)
+check("...sends an answer waiting to be retried at once",
+      in_order(unload, "std::exchange(m_answerRetries, {})", "sendIntentAnswer(it.key()"), True)
 check("...and tells the host it is done only when all of them are",
-      in_order(unload, "if (--*waiting == 0)", "unloadFinished()", "LogosShutdown::Asynchronous"), True)
+      in_order(unload, "m_unloading = true", "++m_unloadCalls", "unloadCallDone()", "LogosShutdown::Asynchronous")
+      and in_order(fn_body("finishUnloadIfDone"), "m_unloadCalls > 0 || !m_unanswered.isEmpty()", "unloadFinished()"),
+      True)
+print("   every delivery taken is held until its answer's call returned, one taken while closing too")
+deliver = fn_body("deliver")
+check("deliver refuses once the unload is done, and holds every delivery it takes before then",
+      in_order(deliver, "if (m_unloaded)", "return QStringLiteral(\"{\\\"ok\\\":false}\")", "m_unanswered.insert(dispatch)",
+               "if (m_unloading)"), True)
+check("...done meaning the flag is set before the host is told",
+      in_order(fn_body("finishUnloadIfDone"), "m_unloaded = true", "unloadFinished()"), True)
+check("...and answers one taken while closing, never refusing it",
+      in_order(deliver, "if (m_unloading)", 'respondIntent(dispatch, false, QJsonObject{}, QStringLiteral("cancelled"))',
+               "return QStringLiteral(\"{\\\"ok\\\":true}\")"), True)
 print("   reading an ask's answer again when the call got no reply")
 check("fetchIntentResult retries a call with no reply before ending the ask",
       in_order(fn_body("fetchIntentResult"), "resultAsyncResult(", "if (!reply.ok() && attempt < kAnswerAttempts)",
@@ -882,7 +896,8 @@ check("respondIntent hands its answer to sendIntentAnswer",
       "sendIntentAnswer(dispatch, ok, toJsonCompact(data)" in fn_body("respondIntent"), True)
 check("...which reads the reply, and tries again only when there was none",
       in_order(fn_body("sendIntentAnswer"), "respondAsyncResult(", "if (res.ok() && !res.value.isEmpty())",
-               "return;", "attempt >= kAnswerAttempts", "sendIntentAnswer(dispatch, ok, dataJson, error, attempt + 1)"),
+               "settle(dispatch)", "return;", "attempt >= kAnswerAttempts", "settle(dispatch)",
+               "m_answerRetries.insert(dispatch", "sendIntentAnswer(dispatch, a.ok, a.dataJson, a.error, a.attempt)"),
       True)
 check("...and the send button waits on the pricing",
       "!root.intentSendPricing" in qml_binding("intentSendDialog", "confirmEnabled"), True)

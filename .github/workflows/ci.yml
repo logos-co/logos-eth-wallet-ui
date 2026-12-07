@@ -149,6 +149,27 @@ jobs:
           n=$(grep -c "  PASS  " /tmp/tables.log)
           echo "assertions: $n"; [ "$n" -ge 1027 ]
 
+  backend:
+    name: the backend's slots and deliveries (nix flake check backend)
+    environment: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && 'public-cache' || '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix and set up the shared cache
+        uses: logos-co/setup-nix-cache-action@v1
+        with:
+          attic-token-ci: ${{ secrets.ATTIC_TOKEN_CI }}
+          attic-token-public: ${{ secrets.ATTIC_TOKEN_PUBLIC }}
+          extra-nix-config: |
+            extra-substituters = https://logos-co.cachix.org
+            extra-trusted-public-keys = logos-co.cachix.org-1:12K8609ho1pCt0erUQrOrs/KmOuhWq/EhVwhzQRb35E=
+
+      # tests/backend compiles the backend against fake clients (tests/backend/fakes) and drives
+      # its deliveries, answers and unload against them.
+      - name: tests/backend
+        run: nix build -L .#checks.x86_64-linux.backend
+
   qml:
     name: qmllint (design system ${{ matrix.ds }})
     environment: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && 'public-cache' || '' }}

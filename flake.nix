@@ -143,6 +143,26 @@
           echo "PASS: the backend's metadata.json provides evm.transactions.send"
           touch $out
         '';
+
+      # The backend's slots and deliveries end to end, against a fake eth_wallet_backend,
+      # tx_sender_module and intents_module (tests/backend).
+      backendTest = system:
+        let pkgs = logos-module-builder.inputs.nixpkgs.legacyPackages.${system};
+        in pkgs.stdenv.mkDerivation {
+          name = "eth-wallet-ui-backend-test";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [ ./src ./tests/backend ];
+          };
+          nativeBuildInputs = [ pkgs.cmake pkgs.qt6.qtbase pkgs.qt6.qtremoteobjects ];
+          buildInputs = [ pkgs.qt6.qtbase pkgs.qt6.qtremoteobjects ];
+          dontWrapQtApps = true;
+          cmakeDir = "../tests/backend";
+          cmakeFlags = [ "-DLOGOS_SDK_INCLUDE=${logos-module-builder.inputs.logos-cpp-sdk}/cpp" ];
+          doCheck = true;
+          checkPhase = "QT_QPA_PLATFORM=offscreen ./backend_test";
+          installPhase = "touch $out";
+        };
     in
     module // {
       packages = builtins.mapAttrs (system: packages:
@@ -157,7 +177,8 @@
         if system == "x86_64-windows" || !(apps ? ui-tests) then apps else withDeps system apps)
         module.apps;
       checks = builtins.mapAttrs (system: checks:
-        if system == "x86_64-windows" then checks else checks // { intent-provider = intentProvider system; })
+        if system == "x86_64-windows" then checks
+        else checks // { intent-provider = intentProvider system; backend = backendTest system; })
         module.checks;
     };
 }

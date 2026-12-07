@@ -1,6 +1,7 @@
 #include "eth_wallet_ui_backend.h"
 
 #include <memory>
+#include <utility>
 
 #include <QDateTime>
 #include <QDebug>
@@ -1197,6 +1198,7 @@ void EthWalletUiBackend::acceptIntentSend(QString requestId)
                 if (!m_deliveredAt.contains(dispatch)) {
                     m_deliveries.close(dispatch);
                     clearIntentReview(dispatch);
+                    settle(dispatch);
                     return;
                 }
                 QJsonObject cur = parseObject(intentSendJson());
@@ -1220,6 +1222,7 @@ void EthWalletUiBackend::acceptIntentSend(QString requestId)
             // intents_module started over while it was handed over: nobody hears how it ends.
             if (!m_deliveredAt.contains(dispatch)) {
                 m_deliveries.settled(sent.requestId);
+                settle(dispatch);
                 QTimer::singleShot(0, this, [this] { withdrawPendingSend(false); });
                 return;
             }
@@ -1321,6 +1324,26 @@ QString EthWalletUiBackend::deliver(const QString &dispatch, const QString &inte
 {
     if (intent != QLatin1String("evm.transactions.send"))
         return QStringLiteral("{\"ok\":false}");
+    // The unload is done (unloadFinished() called, or Synchronous returned) and the host may
+    // tear the backend down at any moment: an answer queued now could never go out, so the
+    // delivery is refused instead, and intents_module knows at once.
+    if (m_unloaded) {
+        qInfo().noquote() << "eth_wallet_ui: evm.transactions.send" << dispatch << "for" << requester
+                          << "refused: the app has closed";
+        return QStringLiteral("{\"ok\":false}");
+    }
+    // Held from here until its answer's call has returned: the unload waits for it.
+    m_unanswered.insert(dispatch);
+    // The app is closing. Taken all the same and answered cancelled: refused, intents_module
+    // would keep its asker waiting for the backstop.
+    if (m_unloading) {
+        qInfo().noquote() << "eth_wallet_ui: evm.transactions.send" << dispatch << "for" << requester
+                          << "answered cancelled as the app closes";
+        QTimer::singleShot(0, this, [this, dispatch] {
+            respondIntent(dispatch, false, QJsonObject{}, QStringLiteral("cancelled"));
+        });
+        return QStringLiteral("{\"ok\":true}");
+    }
     // Taken at once; checked and put on screen after this call returns. Its deadline runs
     // from now, as intents_module's does.
     QElapsedTimer taken;
@@ -1331,7 +1354,14 @@ QString EthWalletUiBackend::deliver(const QString &dispatch, const QString &inte
     const QJsonObject request{{QStringLiteral("requestId"), dispatch},
                               {QStringLiteral("requester"), requester},
                               {QStringLiteral("params"), parseObject(paramsJson)}};
-    QTimer::singleShot(0, this, [this, dispatch, request] { openIntentReview(toJsonCompact(request), dispatch); });
+    QTimer::singleShot(0, this, [this, dispatch, request] {
+        // The app began closing after it was taken: answered with the rest.
+        if (m_unloading) {
+            respondIntent(dispatch, false, QJsonObject{}, QStringLiteral("cancelled"));
+            return;
+        }
+        openIntentReview(toJsonCompact(request), dispatch);
+    });
     return QStringLiteral("{\"ok\":true}");
 }
 
@@ -1355,8 +1385,16 @@ void EthWalletUiBackend::intentsRestarted()
     if (!reviewing.isEmpty()
         && parseObject(intentSendJson()).value(QStringLiteral("requestId")).toString() == reviewing)
         setIntentSendJson(QString());
-    if (!m_deliveries.settled(m_deliveries.sendRequestId).isEmpty())
+    // Nobody waits for an answer to these, or to one waiting to be sent again.
+    const auto retries = std::exchange(m_answerRetries, {});
+    for (auto it = retries.cbegin(); it != retries.cend(); ++it)
+        settle(it.key());
+    settle(reviewing);
+    const QString sending = m_deliveries.settled(m_deliveries.sendRequestId);
+    if (!sending.isEmpty()) {
+        settle(sending);
         withdrawPendingSend(false);
+    }
 }
 
 void EthWalletUiBackend::answerSettledDelivery(const QString &requestId)
@@ -1421,58 +1459,70 @@ LogosShutdown EthWalletUiBackend::aboutToUnload()
 {
     // The review on screen is declined, a send still being handed over is not known, and one
     // waiting on a signer is withdrawn (nothing polls it once the app is gone) and answered from
-    // that. Each ask this app made is withdrawn. Done once intents_module has answered each.
-    auto waiting = std::make_shared<int>(0);
-    const std::function<void()> done = [this, waiting] {
-        if (--*waiting == 0)
-            unloadFinished();
-    };
+    // that. Each ask this app made is withdrawn. An answer waiting to be sent again goes now.
+    // Done once every delivery taken has had its answer's reply (each call has a Timeout, so
+    // this is bounded), a delivery taken from now on included, and each withdrawal its own.
+    m_unloading = true;
+    ++m_unloadCalls;  // this call's own, until everything below is on its way
     const IntentDeliveries::Unloaded held = m_deliveries.unload();
     m_deliveredAt.clear();
-    if (answerOnUnload(held.declined, false, QJsonObject{}, QStringLiteral("cancelled"), done))
-        ++*waiting;
-    if (answerOnUnload(held.unknown, false, QJsonObject{}, QStringLiteral("timeout"), done))
-        ++*waiting;
+    respondIntent(held.declined, false, QJsonObject{}, QStringLiteral("cancelled"));
+    respondIntent(held.unknown, false, QJsonObject{}, QStringLiteral("timeout"));
     if (!held.sending.isEmpty() && isContextReady()) {
-        ++*waiting;
         const QString dispatch = held.sending;
         const QString requestId = held.sendRequestId;
         modules().eth_wallet_backend.cancel_sendAsyncResult(requestId,
-            [this, dispatch, requestId, done](logos::AsyncResult<QString> r) {
+            [this, dispatch, requestId](logos::AsyncResult<QString> r) {
                 // Refused once its broadcast is claimed: how it ends is not known from here.
                 const SendPolled withdrawn = sendPolled(r.ok() ? r.value : QString());
                 const IntentAnswer a = withdrawn.settled
                     ? answerFromOutcome(toJsonCompact(withdrawn.outcome), requestId)
                     : IntentAnswer{false, QJsonObject{}, QStringLiteral("timeout")};
-                if (!answerOnUnload(dispatch, a.ok, a.result, a.error, done))
-                    done();
+                respondIntent(dispatch, a.ok, a.result, a.error);
             },
             Timeout(kUnloadCallMs));
+    } else {
+        respondIntent(held.sending, false, QJsonObject{}, QStringLiteral("timeout"));
     }
     for (IntentAsk *ask : {&m_handoffAsk, &m_unlockAsk, &m_approvalAsk})
-        if (withdrawOnUnload(ask->drop(), done))
-            ++*waiting;
-    return *waiting ? LogosShutdown::Asynchronous : LogosShutdown::Synchronous;
+        withdrawOnUnload(ask->drop());
+    const auto retries = std::exchange(m_answerRetries, {});
+    for (auto it = retries.cbegin(); it != retries.cend(); ++it)
+        sendIntentAnswer(it.key(), it->ok, it->dataJson, it->error, it->attempt);
+    unloadCallDone();
+    return m_unloaded ? LogosShutdown::Synchronous : LogosShutdown::Asynchronous;
 }
 
-bool EthWalletUiBackend::answerOnUnload(const QString &dispatch, bool ok, const QJsonObject &data,
-                                        const QString &error, const std::function<void()> &done)
-{
-    if (dispatch.isEmpty() || !isContextReady())
-        return false;
-    modules().bind_intents(kIntentsModule).respondAsyncResult(dispatch, ok, toJsonCompact(data),
-        ok ? QString() : intentsModuleError(error), [done](logos::AsyncResult<QString>) { done(); },
-        Timeout(kUnloadCallMs));
-    return true;
-}
-
-bool EthWalletUiBackend::withdrawOnUnload(const IntentAsk::Open &open, const std::function<void()> &done)
+void EthWalletUiBackend::withdrawOnUnload(const IntentAsk::Open &open)
 {
     if (open.handle.isEmpty() || !isContextReady())
-        return false;
+        return;
+    ++m_unloadCalls;
     modules().bind_intents(kIntentsModule).cancelAsyncResult(open.handle, open.receipt,
-        [done](logos::AsyncResult<QString>) { done(); }, Timeout(kUnloadCallMs));
-    return true;
+        [this](logos::AsyncResult<QString>) { unloadCallDone(); }, Timeout(kUnloadCallMs));
+}
+
+void EthWalletUiBackend::settle(const QString &dispatch)
+{
+    if (!dispatch.isEmpty())
+        m_unanswered.remove(dispatch);
+    finishUnloadIfDone();
+}
+
+void EthWalletUiBackend::unloadCallDone()
+{
+    --m_unloadCalls;
+    finishUnloadIfDone();
+}
+
+void EthWalletUiBackend::finishUnloadIfDone()
+{
+    if (!m_unloading || m_unloaded || m_unloadCalls > 0 || !m_unanswered.isEmpty())
+        return;
+    // Before unloadFinished(): from here deliver() refuses (see there). This is also what makes
+    // aboutToUnload() return Synchronous.
+    m_unloaded = true;
+    unloadFinished();
 }
 
 void EthWalletUiBackend::withdraw(const IntentAsk::Open &open)
@@ -1550,8 +1600,10 @@ void EthWalletUiBackend::sendIntentAnswer(const QString &dispatch, bool ok, cons
 {
     if (!isContextReady()) {
         qWarning().noquote() << "eth_wallet_ui: no intents_module to answer" << dispatch;
+        settle(dispatch);
         return;
     }
+    // As the app closes, the host waits only a little while: one short try.
     modules().bind_intents(kIntentsModule).respondAsyncResult(dispatch, ok, dataJson, error,
         [this, dispatch, ok, dataJson, error, attempt](logos::AsyncResult<QString> res) {
             // A reply either way is final. Refused means intents_module no longer waits for
@@ -1560,17 +1612,25 @@ void EthWalletUiBackend::sendIntentAnswer(const QString &dispatch, bool ok, cons
             if (res.ok() && !res.value.isEmpty()) {
                 if (!replyOk(res.value))
                     qInfo().noquote() << "eth_wallet_ui: intents_module did not take the answer to" << dispatch;
+                settle(dispatch);
                 return;
             }
             // No reply: the answer may not have arrived. Sending it again is safe, because a
             // second copy of one that did arrive is refused.
-            if (attempt >= kAnswerAttempts) {
+            if (attempt >= kAnswerAttempts || m_unloading) {
                 qWarning().noquote() << "eth_wallet_ui: could not answer" << dispatch << "after" << attempt << "tries";
+                settle(dispatch);
                 return;
             }
-            QTimer::singleShot(kAnswerRetryMs * attempt, this, [this, dispatch, ok, dataJson, error, attempt] {
-                sendIntentAnswer(dispatch, ok, dataJson, error, attempt + 1);
+            m_answerRetries.insert(dispatch, PendingAnswer{ok, dataJson, error, attempt + 1});
+            QTimer::singleShot(kAnswerRetryMs * attempt, this, [this, dispatch] {
+                const auto it = m_answerRetries.constFind(dispatch);
+                if (it == m_answerRetries.cend())
+                    return;  // sent as the app closed, or intents_module started over
+                const PendingAnswer a = *it;
+                m_answerRetries.erase(it);
+                sendIntentAnswer(dispatch, a.ok, a.dataJson, a.error, a.attempt);
             });
         },
-        Timeout(kIntentsCallMs));
+        Timeout(m_unloading ? kUnloadCallMs : kIntentsCallMs));
 }

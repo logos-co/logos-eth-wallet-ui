@@ -123,7 +123,11 @@ before then and starts no send that could answer after it. A send still waiting 
 is withdrawn if the sender still can; one already being broadcast is followed to its end, and
 its app hears how it ended if that is before `intents_module`'s deadline, or `timeout` if not.
 For an app, `timeout` means not known, never "not sent". An answer whose call to
-`intents_module` gets no reply is sent again, up to three tries. If `intents_module` restarts,
+`intents_module` gets no reply is sent again, up to three tries. When the app closes, the
+review on screen is declined, a send still being handed over is answered `timeout`, a send
+waiting on a signer is withdrawn and answered from that, and a request arriving meanwhile is
+answered `cancelled`; the app goes only once each answer's call has returned (one short try
+each). If `intents_module` restarts,
 its deliveries go with it: the review comes down unanswered (one whose send is being handed over,
 once the sender answers) and a send made for one is withdrawn. An app that cancels its request after the review is up doesn't take the review down:
 `intents_module` doesn't tell a provider yet
@@ -181,6 +185,10 @@ and select is one in a phone-wide window, and that none is at 1180 px.
 `doctests/eth-wallet-ui-e2e.test.yaml` builds the actual plugin and its seven
 core modules, including `evm_assets_module`, then checks the empty-wallet UI through the QML
 inspector.
+
+`nix build .#checks.<system>.backend` compiles the backend against fake clients
+(`tests/backend/fakes`) and drives its deliveries, its answers to `intents_module` and its unload
+(`tests/backend/backend_test.cpp`); CI runs it.
 
 `nix run .#ui-tests` runs `tests/*.mjs` in Basecamp: the backend as a core module, the
 intents through `intents_module` both ways (with the probe app in `tests/fixtures/intent-probe`,
