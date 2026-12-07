@@ -226,6 +226,10 @@ private:
     quint64 m_registryGen = 0;
     /// Polls a pending send until it settles. Stopped once nothing is in flight.
     QTimer m_sendPoll;
+    /// A `send_status` read is out: one at a time.
+    bool m_sendPolling = false;
+    /// Counts address-book reads, so only the newest started applies.
+    quint64 m_contactsRead = 0;
     QTimer m_accountsPoll;
     InFlight m_accountsRead;
     /// Sweeps broadcast transactions for receipts. Runs only while a row is pending.

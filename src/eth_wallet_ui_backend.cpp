@@ -750,9 +750,14 @@ void EthWalletUiBackend::pollSend()
     }
     // Only a final reply ends the wait. A refusal that may yet pass is asked again: dropping
     // it leaves an approved send that nothing ever broadcasts. `send_status` is SYNC and
-    // dispatches queued events inline: a cancel that settled this send inside it stands.
+    // dispatches queued events inline: a cancel that settled this send inside it stands, and a
+    // tick or an event inside it reads nothing more (the next tick reads again).
+    if (m_sendPolling)
+        return;
     const QString settledId = pendingRequestId();
+    m_sendPolling = true;
     const SendPolled polled = sendPolled(modules().eth_wallet_backend.send_status(settledId));
+    m_sendPolling = false;
     if (!polled.settled || pendingRequestId() != settledId)
         return;
 
@@ -1059,8 +1064,11 @@ void EthWalletUiBackend::loadContacts()
 {
     if (closing())
         return;
+    // A save or a forget meanwhile reads the book again: that newer read answers, and this
+    // older one, which may predate the change, is dropped.
+    const quint64 read = ++m_contactsRead;
     const QString reply = modules().eth_wallet_backend.list_contacts();
-    if (closing())
+    if (closing() || read != m_contactsRead)
         return;
     // A failed read KEEPS the book that is on screen, exactly as the account names do: an
     // empty picker tab is indistinguishable from "you have no contacts", and it is not that.

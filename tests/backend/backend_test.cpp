@@ -259,6 +259,52 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(finished, 5000);
     }
 
+    // ---- reads: one at a time, and an older reply never lands over a newer one ----
+
+    // A status read that takes longer than the poll's 1.5 s: the next tick used to send a second
+    // one from inside the first's wait, and the event did too.
+    void theSendPollReadsOneAtATime() {
+        start();
+        wallet().answer("send", "{\"ok\":true,\"requestId\":\"r2\",\"handle\":\"h2\"}");
+        int reads = 0;
+        wallet().answers["send_status"] = [this, &reads](const QVariantList &) {
+            if (++reads == 1) {
+                wallet().sendStatusChanged(QStringLiteral("r2"));
+                QTest::qWait(2000);  // a synchronous call's own event loop, past the next tick
+            }
+            return QStringLiteral("{\"ok\":true,\"status\":\"awaitingApproval\",\"final\":false}");
+        };
+        b->submitSend("{\"to\":\"0x2222222222222222222222222222222222222222\",\"value\":\"1\"}");
+        QTRY_VERIFY_WITH_TIMEOUT(wallet().count("send_status") >= 2, 10000);
+        QCOMPARE(wallet().most.value("send_status"), 1);
+        QCOMPARE(b->pendingRequestId(), QStringLiteral("r2"));
+    }
+
+    // The address book read while the person saves a contact: the read that started first
+    // answers last, with the book as it was, and used to put it back over the saved one.
+    void anOlderAddressBookReadDoesNotUndoASave() {
+        start();
+        const QString before = QStringLiteral("{\"ok\":true,\"contacts\":[]}");
+        const QString saved = QStringLiteral("{\"ok\":true,\"contacts\":[{\"address\":\"0x3333333333333333333333333333333333333333\",\"name\":\"Ann\"}]}");
+        bool stored = false, savedOk = false;
+        int reads = 0;
+        wallet().answers["list_contacts"] = [&](const QVariantList &) -> QString {
+            if (++reads == 1) {
+                savedOk = b->saveContact(QStringLiteral("0x3333333333333333333333333333333333333333"), QStringLiteral("Ann"));
+                return before;  // read before the save was stored
+            }
+            return stored ? saved : before;
+        };
+        wallet().answers["save_contact"] = [&](const QVariantList &) {
+            stored = true;
+            return QStringLiteral("{\"ok\":true}");
+        };
+        b->refresh();
+        QVERIFY(savedOk);
+        QCOMPARE(reads, 2);
+        QCOMPARE(parse(QStringLiteral("{\"c\":%1}").arg(b->contactsJson())).value("c").toArray().size(), 1);
+    }
+
     // ---- answers outside an unload, unchanged ----
 
     // An answer whose call got no reply is sent again, three tries in all; a refusal is final.
