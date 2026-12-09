@@ -132,6 +132,8 @@ Window {
         property string networkScope: "both"
         property string verifiedProxyJson: JSON.stringify({ ok: true, chainId: 11155111, mode: "off" })
         property string accountsJson: JSON.stringify([probe.me, probe.other])
+        property bool accountsKnown: true
+        property bool networksKnown: true
         property string selectedAccount: probe.me
         property string accountLabelsJson: JSON.stringify({ "8626f6940e2eb28930efb4cef49b2d1f2c9c1199": "Main account" })
         property string accountWalletsJson: "{}"

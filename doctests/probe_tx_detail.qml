@@ -247,6 +247,7 @@ Item {
             activeNetworkJson: JSON.stringify({ chainId: 11155111, name: "Sepolia",
                                                 nativeSymbol: "ETH", testnet: true }),
             networksJson: "[]", accountsJson: JSON.stringify([probe.me]),
+            accountsKnown: true, networksKnown: true,
             accountLabelsJson: "{}", feeTiersJson: "{}",
             verifiedProxyJson: JSON.stringify({ ok: true, chainId: 11155111, mode: "off" }),
             scopedDataFresh: true, dataLoading: false, quoteLoading: false,

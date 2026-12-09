@@ -37,6 +37,8 @@ class EthWalletUi
     PROP(QString networksJson="[]" READONLY)
     // Device-wide scope from eth_rpc_module: mainnets | testnets | both.
     PROP(QString networkScope="mainnets" READONLY)
+    // Whether networksJson and networkScope have been read at least once.
+    PROP(bool networksKnown=false READONLY)
 
     // eth_rpc's verdict for the UI-local selected chain, via the backend:
     // { ok, chainId, mode, state, usable, blocking, message, action, detail }.
@@ -44,6 +46,9 @@ class EthWalletUi
     PROP(QString verifiedProxyJson="{}" READONLY)
 
     PROP(QString accountsJson="[]" READONLY)
+    // Whether accountsJson has been read at least once. Until then an empty list means unread,
+    // not "no accounts": a read refused at startup (logos-basecamp#558) must not say empty.
+    PROP(bool accountsKnown=false READONLY)
     PROP(QString selectedAccount="" READONLY)
     // Account names from the keystore, { "<lowercase hex, no 0x>": "<name>" }. An account with
     // no entry is shown by address — never by an invented "Account 2", which RENUMBERS when an

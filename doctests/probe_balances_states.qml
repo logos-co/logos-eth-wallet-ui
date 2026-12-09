@@ -92,6 +92,8 @@ Item {
         property string verifiedProxyJson: JSON.stringify({ ok: true, chainId: 11155111,
                                                             mode: "off" })
         property string accountsJson: JSON.stringify([probe.me])
+        property bool accountsKnown: true
+        property bool networksKnown: true
         // The address book is a tab, always built, so its three properties are read here too.
         property string contactsJson: "[]"
         property string contactsError: ""

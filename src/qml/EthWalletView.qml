@@ -1568,6 +1568,8 @@ Item {
                 LogosBadge {
                     id: chainChip
                     objectName: "chainChip"
+                    // The scope is unknown until the networks have been read.
+                    visible: root.ready && root.backend.networksKnown
                     Layout.alignment: Qt.AlignVCenter
                     text: root.scopeLabel
                     color: root.networkScope === "testnets" || root.networkScope === "both" ? Theme.palette.accentOrange : Theme.palette.success
@@ -1607,7 +1609,9 @@ Item {
         // No wallet at all (nothing locked to unlock either): say where accounts come from.
         ColumnLayout {
             objectName: "noWalletsState"
-            visible: root.ready && root.noAccounts && Roster.lockedWallets(root.signerWallets).length === 0
+            // Only once the accounts have been read: a refused read is unread, not empty.
+            visible: root.ready && root.backend.accountsKnown && root.noAccounts
+                     && Roster.lockedWallets(root.signerWallets).length === 0
             Layout.fillWidth: true
             Layout.topMargin: Theme.spacing.xxlarge
             spacing: Theme.spacing.small
