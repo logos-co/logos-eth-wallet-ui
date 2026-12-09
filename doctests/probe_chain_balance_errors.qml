@@ -68,6 +68,8 @@ Item {
         property string verifiedProxyJson: JSON.stringify({ mode: "required", state: "ready",
                                                             usable: true, blocking: false })
         property string accountsJson: JSON.stringify([probe.me])
+        property bool accountsKnown: true
+        property bool networksKnown: true
         property string selectedAccount: probe.me
         property string accountLabelsJson: "{}"
         property string accountWalletsJson: "{}"

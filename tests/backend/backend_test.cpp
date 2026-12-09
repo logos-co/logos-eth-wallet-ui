@@ -644,6 +644,61 @@ private slots:
         QCOMPARE(answersTo("d12"), QStringList());
     }
 
+    // ---- a read refused at startup is unread, not empty, and is read again ----
+
+    // logos-basecamp#558: a module backend's first calls can be refused while it loads. The
+    // view said "No Ethereum accounts yet" until Retry; now nothing claims empty, and the
+    // reads go out again on their own.
+    void aRefusedStartupReadIsReadAgainNotShownEmpty() {
+        int accountsCalls = 0, networksCalls = 0;
+        wallet().answers["list_accounts"] = [&accountsCalls](const QVariantList &) {
+            return ++accountsCalls <= 2 ? FakeModule::noReply()
+                                        : QStringLiteral("{\"ok\":true,\"accounts\":[\"%1\"]}").arg(kAccount);
+        };
+        wallet().answers["list_networks"] = [&networksCalls](const QVariantList &) {
+            return ++networksCalls <= 1 ? FakeModule::noReply() : kNetworks;
+        };
+        b->_logosCoreSetLogosModulesPtr_(m);
+        b->_logosCoreSetUnloadFinished_([this] { finished = true; ++finishes; });
+        b->_logosCoreSetContext_({}, {}, {});
+        QVERIFY(!b->accountsKnown());
+        QVERIFY(!b->networksKnown());
+        QVERIFY(!b->lastError().isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(b->selectedAccount(), kAccount, 6000);
+        QVERIFY(b->accountsKnown());
+        QVERIFY(b->networksKnown());
+        QCOMPARE(b->networkScope(), QStringLiteral("testnets"));
+        QCOMPARE(accountsCalls, 3);
+    }
+
+    // Once read, a list stays known: a later refused read keeps what is on screen.
+    void aListReadOnceStaysKnownWhenALaterReadIsRefused() {
+        start();
+        QVERIFY(b->accountsKnown());
+        QVERIFY(b->networksKnown());
+        wallet().answer("list_accounts", FakeModule::noReply());
+        wallet().answer("list_networks", FakeModule::noReply());
+        b->refresh();
+        QVERIFY(b->accountsKnown());
+        QVERIFY(b->networksKnown());
+        QCOMPARE(b->selectedAccount(), kAccount);
+    }
+
+    // The re-reads back off, and none starts once the app is closing.
+    void startupReReadsBackOffAndStopAtUnload() {
+        wallet().answer("list_accounts", FakeModule::noReply());
+        b->_logosCoreSetLogosModulesPtr_(m);
+        b->_logosCoreSetUnloadFinished_([this] { finished = true; ++finishes; });
+        b->_logosCoreSetContext_({}, {}, {});
+        QTest::qWait(100);  // the startup refresh and the one it queues
+        const int first = wallet().count("list_accounts");
+        QTest::qWait(3400);  // re-reads at 1 s and 3 s
+        QCOMPARE(wallet().count("list_accounts"), first + 2);
+        unload();
+        QTest::qWait(4500);  // the next would have gone at 7 s
+        QCOMPARE(wallet().count("list_accounts"), first + 2);
+    }
+
     // Nothing held: the unload is done at once. A delivery after that is refused: the host may
     // tear the backend down before an answer queued for it goes out.
     void anIdleUnloadIsSynchronousAndRefusesWhatFollows() {

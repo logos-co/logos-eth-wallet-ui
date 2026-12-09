@@ -63,6 +63,8 @@ Item {
         property string verifiedProxyJson: JSON.stringify({ ok: true, chainId: 11155111,
                                                             mode: "off" })
         property string accountsJson: JSON.stringify([probe.me, probe.other])
+        property bool accountsKnown: true
+        property bool networksKnown: true
         property string selectedAccount: probe.me
         property string accountLabelsJson: "{}"
         // `other` is held by a Keycard Shell, `me` by the keystore.

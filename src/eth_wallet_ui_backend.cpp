@@ -20,6 +20,10 @@ namespace {
 constexpr int kSendPollMs = 1500;
 constexpr int kPendingPollMs = 5000;
 constexpr int kAccountsPollMs = 15000;
+// Reads refused while the backend is still loading (logos-basecamp#558) are read again, with
+// these waits doubling: 1, 2, 4, 8 and 16 s.
+constexpr int kStartupRetryMs = 1000;
+constexpr int kStartupRetries = 5;
 // eth_rpc's verdict TTL is also 5s, so a tick typically MISSES that cache and pays a real
 // probe. Every poll below is asynchronous for exactly that reason.
 constexpr int kVerifiedPollMs = 5000;
@@ -245,6 +249,8 @@ void EthWalletUiBackend::onContextReady()
     m_accountsPoll.setInterval(kAccountsPollMs);
     QObject::connect(&m_accountsPoll, &QTimer::timeout, this, [this] { refreshAccounts(); });
     m_accountsPoll.start();
+    m_startupRetry.setSingleShot(true);
+    QObject::connect(&m_startupRetry, &QTimer::timeout, this, [this] { refresh(); });
     m_sendPoll.setInterval(kSendPollMs);
     QObject::connect(&m_sendPoll, &QTimer::timeout, [this] { pollSend(); });
     m_pendingPoll.setInterval(kPendingPollMs);
@@ -347,6 +353,7 @@ void EthWalletUiBackend::loadNetwork()
     const QJsonArray networks = registry.value(QStringLiteral("networks")).toArray();
     setNetworksJson(QString::fromUtf8(QJsonDocument(networks).toJson(QJsonDocument::Compact)));
     setNetworkScope(registry.value(QStringLiteral("scope")).toString(QStringLiteral("mainnets")));
+    setNetworksKnown(true);
     const int chosen = chooseChain(networks, shown().chainId);
     if (chosen == 0)
         setActiveNetworkJson(QStringLiteral("{}"));
@@ -409,6 +416,7 @@ void EthWalletUiBackend::loadAccounts()
     if (failed(reply, QStringLiteral("accounts")))
         return;
     setAccountsJson(member(reply, "accounts"));
+    setAccountsKnown(true);
 
     // A failed read KEEPS the previous names rather than blanking the picker: a missing name
     // is cosmetic, and flickering an account's identity is worse than showing a stale one.
@@ -602,6 +610,15 @@ void EthWalletUiBackend::refresh()
         m_refreshAgain = false;
         refreshSoon();
     }
+    retryUnreadStartup();
+}
+
+void EthWalletUiBackend::retryUnreadStartup()
+{
+    if (closing() || (accountsKnown() && networksKnown()) || m_startupRetry.isActive()
+        || m_startupRetries >= kStartupRetries)
+        return;
+    m_startupRetry.start(kStartupRetryMs << m_startupRetries++);
 }
 
 void EthWalletUiBackend::selectAccount(QString address)
@@ -1635,7 +1652,7 @@ LogosShutdown EthWalletUiBackend::aboutToUnload()
     m_unloadClock.start();
     QTimer::singleShot(kUnloadBudgetMs, Qt::PreciseTimer, this, [this] { unloadDeadlinePassed(); });
     // Nothing new starts from here: no poll, no read, no send (closing()).
-    for (QTimer *t : {&m_accountsPoll, &m_sendPoll, &m_pendingPoll, &m_vpPoll, &m_quotePoll})
+    for (QTimer *t : {&m_accountsPoll, &m_startupRetry, &m_sendPoll, &m_pendingPoll, &m_vpPoll, &m_quotePoll})
         t->stop();
     setSweep(false);
     ++m_unloadCalls;  // this call's own, until everything below is on its way

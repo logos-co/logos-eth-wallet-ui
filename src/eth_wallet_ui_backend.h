@@ -227,6 +227,8 @@ private:
     /// synchronously from an IPC callback blocks the thread that would deliver the reply.
     void refreshSoon();
     void loadContacts();
+    /// Reads the accounts and networks again while either has never been read.
+    void retryUnreadStartup();
 
     bool m_inFlight = false;
     /// One outstanding re-read of a network that could not be read. Withdrawing the chain
@@ -245,6 +247,8 @@ private:
     /// Counts address-book reads, so only the newest started applies.
     quint64 m_contactsRead = 0;
     QTimer m_accountsPoll;
+    QTimer m_startupRetry;
+    int m_startupRetries = 0;
     InFlight m_accountsRead;
     /// Sweeps broadcast transactions for receipts. Runs only while a row is pending.
     QTimer m_pendingPoll;

@@ -39,6 +39,8 @@ property string networksJson: "[]"
 property string networkScope: "mainnets"
 property string verifiedProxyJson: "{}"
 property string accountsJson: "[]"
+property bool accountsKnown: true
+property bool networksKnown: true
 property string selectedAccount: ""
 property string accountLabelsJson: "{}"
 property string accountWalletsJson: "{}"
@@ -162,6 +164,14 @@ function pollSend(a) {}
   check("...and nothing on the QML path",probe.qmlPath===0)
   fake.signerWalletsJson="[]"
   check("no wallet at all: where accounts come from instead",find(view.item,"noWalletsState").visible && !find(view.item,"accountsLocked_Keycard"))
+  // logos-basecamp#558: a read refused at startup leaves the list unread, not empty.
+  fake.accountsKnown=false; fake.networksKnown=false
+  fake.lastError="accounts: the wallet backend refused the request"
+  check("an unread account list is not \"No Ethereum accounts yet\"",!find(view.item,"noWalletsState").visible)
+  check("...the error says what happened instead",find(view.item,"errorLabel").visible)
+  check("an unread scope shows no chip, not MAINNETS",!find(view.item,"chainChip").visible)
+  fake.accountsKnown=true; fake.networksKnown=true; fake.lastError=""
+  check("once read and empty, it says so",find(view.item,"noWalletsState").visible && find(view.item,"chainChip").visible)
   Qt.exit(probe.failures ? 1 : 0)
  } }
  Component.onCompleted: {
